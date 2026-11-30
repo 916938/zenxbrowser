@@ -29,7 +29,7 @@ const agentOnly = {
 };
 
 const AGENT_PAGE = "Agent Router 控制台 数据看板 当前余额 $1276.60 历史消耗 $500.00 G github_206707 chevron_down";
-const ANY_PAGE = "Any Router 控制台 数据看板 L linuxdo_85789 👋晚上好，linuxdo_85789 账户数据 当前余额 $5121.77 历史消耗 $1236.94";
+const ANY_PAGE = "Any Router 控制台 概览 历史使用情况 $1236.94 剩余额度 正常 $5121.77";
 
 /** 按导航到的 URL 返回对应站点的页面正文——这是多站点能力的关键验证点。 */
 function runner(options: { calls?: string[][]; pages?: Record<string, string>; browsers?: Browser[] } = {}): Runner {
@@ -45,7 +45,9 @@ function runner(options: { calls?: string[][]; pages?: Record<string, string>; b
     if (args[0] === "session" && args[1] === "stop") return { stdout: "", exitCode: 0 };
     if (args[0] === "navigate") { current = args[1]; return { stdout: "", exitCode: 0 }; }
     if (args[0] === "evaluate") {
-      return { stdout: JSON.stringify({ ok: true, tab_id: 7, value: pages[current] ?? "" }), exitCode: 0 };
+      const value = current === anyRouter.consoleUrl && args[1]?.includes("localStorage")
+        ? "linuxdo_85789" : pages[current] ?? "";
+      return { stdout: JSON.stringify({ ok: true, tab_id: 7, value }), exitCode: 0 };
     }
     throw new Error(`unexpected args: ${args.join(" ")}`);
   };
@@ -100,7 +102,7 @@ test("AnyRouter 的 alreadyCheckedIn 恒为 false（站点无此提示）", () =
 test("AnyRouter 登出态判定：问候语消失且出现登录入口", () => {
   assert.equal(anyRouter.classify.loggedOut("Any Router 登 录 注册 使用 GitHub 继续"), true);
   assert.equal(anyRouter.classify.loggedOut("Continue with LinuxDO Sign in"), true);
-  // 已登录页即便带"登录"字样也不算登出（问候语在）
+  // 新版控制台即使带导航也不算登出。
   assert.equal(anyRouter.classify.loggedOut(ANY_PAGE), false);
 });
 

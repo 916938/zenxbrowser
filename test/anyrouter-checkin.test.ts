@@ -30,25 +30,26 @@ const account = {
   anyrouterIdentity: "linuxdo_85789",
 };
 
-// 实测页面正文（节选）：AnyRouter 控制台登录态
+// 2026-11-30 实测新版概览正文（节选）：折叠菜单不包含用户名。
 const CONSOLE_LOGGED_IN = `Any Router
-首页
+主页
 控制台
-定价
-使用指南
-L
-linuxdo_85789
-控制台
+概览
 数据看板
-API令牌
-👋晚上好，linuxdo_85789
-账户数据
-当前余额
+API 密钥
+钱包
+个人资料
+用量概览
+历史使用情况
+$1236.94
+总消耗 (USD)
+剩余额度
+正常
 $5121.77
-历史消耗
-$1236.94`;
+近 24 小时消耗
+$0`;
 
-const CONSOLE_OTHER_USER = CONSOLE_LOGGED_IN.replace(/linuxdo_85789/g, "linuxdo_99999");
+const CONSOLE_OTHER_USER = CONSOLE_LOGGED_IN;
 
 type ScriptOptions = {
   text?: string;
@@ -58,6 +59,7 @@ type ScriptOptions = {
   startExitCode?: number;
   stopExitCode?: number;
   evaluateStdout?: string;
+  pageIdentity?: string | null;
 };
 
 function runner(options: ScriptOptions = {}): Runner {
@@ -70,8 +72,11 @@ function runner(options: ScriptOptions = {}): Runner {
     if (args[0] === "session" && args[1] === "stop") return { stdout: "", exitCode: options.stopExitCode ?? 0 };
     if (args[0] === "navigate") return { stdout: "reached=load", exitCode: options.navigateExitCode ?? 0 };
     if (args[0] === "evaluate") {
+      const value = args[1]?.includes("localStorage")
+        ? options.pageIdentity === null ? "" : options.pageIdentity ?? account.anyrouterIdentity
+        : options.text ?? CONSOLE_LOGGED_IN;
       return {
-        stdout: options.evaluateStdout ?? JSON.stringify({ ok: true, tab_id: 7, value: options.text ?? CONSOLE_LOGGED_IN }),
+        stdout: options.evaluateStdout ?? JSON.stringify({ ok: true, tab_id: 7, value }),
         exitCode: 0,
       };
     }
@@ -104,10 +109,12 @@ test("totalSpent 读取历史消耗", () => {
   assert.equal(anyRouter.parse.totalSpent("没有消耗信息"), null);
 });
 
-test("identity 从问候语提取站点身份", () => {
-  assert.equal(anyRouter.classify.identity(CONSOLE_LOGGED_IN), "linuxdo_85789");
+test("identity 旧问候语兼容；新版身份读取脚本不访问令牌", () => {
   assert.equal(anyRouter.classify.identity("早上好，linuxdo_111 控制台"), "linuxdo_111");
-  assert.equal(anyRouter.classify.identity("没有问候语"), null);
+  assert.equal(anyRouter.classify.identity(CONSOLE_LOGGED_IN), null);
+  assert.match(anyRouter.readIdentityScript(), /localStorage\.getItem\("user"\)/);
+  assert.match(anyRouter.readIdentityScript(), /user\.username/);
+  assert.doesNotMatch(anyRouter.readIdentityScript(), /access_token/);
 });
 
 test("loggedIn 认控制台与问候语", () => {
@@ -118,7 +125,7 @@ test("loggedIn 认控制台与问候语", () => {
 
 test("适配器元数据", () => {
   assert.equal(anyRouter.domain, "anyrouter.top");
-  assert.equal(anyRouter.consoleUrl, "https://anyrouter.top/console");
+  assert.equal(anyRouter.consoleUrl, "https://anyrouter.top/dashboard/overview");
 });
 
 // ---------------------------------------------------------------------------
@@ -141,7 +148,7 @@ test("签到成功：导航+核对身份+读到余额", async (t) => {
 
   // 导航目标必须是 AnyRouter 控制台
   const navigate = calls.find((c) => c[0] === "navigate");
-  assert.ok(navigate?.includes("https://anyrouter.top/console"));
+  assert.ok(navigate?.includes("https://anyrouter.top/dashboard/overview"));
   // 隔离窗口必定回收
   assert.ok(calls.some((c) => c[0] === "session" && c[1] === "stop"));
 });
@@ -160,7 +167,7 @@ test("账本记在 <别名>@anyrouter 下，与 AgentRouter 分开", async (t) =
 test("身份不符立即停止，不写成功记录", async (t) => {
   const { home, dbFile } = await temporary(t);
   await rejectsWithCode(
-    anyrouterCheckin(home, runner({ text: CONSOLE_OTHER_USER }), "edge-6", 60_000, { sleep: noSleep, dbFile }),
+    anyrouterCheckin(home, runner({ text: CONSOLE_OTHER_USER, pageIdentity: "linuxdo_99999" }), "edge-6", 60_000, { sleep: noSleep, dbFile }),
     "IDENTITY_MISMATCH",
   );
   // 失败也要留痕
@@ -168,6 +175,31 @@ test("身份不符立即停止，不写成功记录", async (t) => {
   assert.equal(rows.length, 1);
   assert.equal(rows[0].ok, false);
   assert.equal(rows[0].errorCode, "IDENTITY_MISMATCH");
+});
+
+test("新版折叠菜单不显示用户名时从页面账号资料核对", async (t) => {
+  const { home, dbFile } = await temporary(t);
+  const calls: string[][] = [];
+  const result = await anyrouterCheckin(home, runner({ calls }), "edge-6", 60_000, { sleep: noSleep, dbFile });
+  assert.equal(result.ok, true);
+  assert.ok(calls.some((args) => args[0] === "evaluate" && args[1]?.includes("localStorage")));
+});
+
+test("页面账号资料缺失仍拒绝签到，不凭正文猜身份", async (t) => {
+  const { home, dbFile } = await temporary(t);
+  await rejectsWithCode(
+    anyrouterCheckin(home, runner({ pageIdentity: null }), "edge-6", 60_000, { sleep: noSleep, dbFile }),
+    "IDENTITY_MISMATCH",
+  );
+});
+
+test("新版登录页明确报 LOGGED_OUT，不误报身份不符", async (t) => {
+  const { home, dbFile } = await temporary(t);
+  const text = "Any Router 登录 没有账号？ 注册 用户名或电子邮件 密码 忘记密码？";
+  await rejectsWithCode(
+    anyrouterCheckin(home, runner({ text, pageIdentity: null }), "edge-6", 60_000, { sleep: noSleep, dbFile }),
+    "LOGGED_OUT",
+  );
 });
 
 test("未绑定 AnyRouter 身份时报错", async (t) => {
@@ -262,7 +294,7 @@ for (const kind of ["stale", "newer-checkin", "missing-spent"] as const) {
       alias: "edge-6@anyrouter", instanceId: edge.instance_id, identity: account.anyrouterIdentity,
       ok: true, balanceBefore: null, balanceAfter: 5114.41, credited: false, errorCode: null }, dbFile);
     const text = CONSOLE_LOGGED_IN.replace("5121.77", "5042.16").replace("1236.94", "1366.55");
-    const result = await anyrouterCheckin(home, runner({ text: kind === "missing-spent" ? text.split("历史消耗")[0] : text }),
+    const result = await anyrouterCheckin(home, runner({ text: kind === "missing-spent" ? text.replace(/历史使用情况\s*\$[\d,]+(?:\.\d+)?/, "历史使用情况") : text }),
       "edge-6", 60_000, { sleep: noSleep, dbFile });
     assert.equal(result.spentDelta, null);
     assert.equal(result.creditDelta, -72.25);

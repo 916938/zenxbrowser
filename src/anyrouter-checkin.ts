@@ -273,10 +273,23 @@ async function runAnyRouterSteps(
   });
   remaining();
   const text = parseEvaluate(evaluate.stdout);
+  if (anyRouter.classify.loggedOut(text)) {
+    throw new ZenxError("LOGGED_OUT", "AnyRouter 当前停在登录页；未执行签到或记录余额。请在该 Profile 重新登录后重试。", { alias: account.alias });
+  }
+  const manual = anyRouter.classify.manualIntervention(text);
+  if (manual) {
+    throw new ZenxError("MANUAL_INTERVENTION_REQUIRED", `AnyRouter 需要人工处理授权或验证（${manual}）；停止。`, { alias: account.alias });
+  }
 
-  // 身份校验（红线）：页面身份与绑定身份不符立即停止，不记录任何结果。
-  if (!text.includes(identity)) {
-    throw new ZenxError("IDENTITY_MISMATCH", `控制台正文未包含预期的 AnyRouter 身份 ${identity}；立即停止。请核对绑定身份或该 Profile 当前登录的站点账号。`, { alias: account.alias });
+  // 新版用户名折叠在菜单里，正文不再包含它；从页面账号资料精确核对，不读访问令牌。
+  const identityReply = await run(["evaluate", anyRouter.readIdentityScript(), "--session", sessionId, "--json"], {
+    timeoutMs: Math.min(60_000, remaining()), env: { BSK_BROWSER_WAIT_MS: "0" },
+  });
+  remaining();
+  const pageIdentity = parseEvaluate(identityReply.stdout);
+  if (pageIdentity !== identity) {
+    const detail = pageIdentity ? `页面身份 ${pageIdentity}` : "页面账号资料中没有可核对的用户名";
+    throw new ZenxError("IDENTITY_MISMATCH", `${detail}，与预期的 AnyRouter 身份 ${identity} 不符；立即停止。请核对绑定身份或该 Profile 当前登录的站点账号。`, { alias: account.alias });
   }
 
   const balanceAfter = extractBalance(text);

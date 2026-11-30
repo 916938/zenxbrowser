@@ -31,9 +31,14 @@ const plainAccount = {
   boundAt: "2026-09-13T09:32:45.124Z",
 };
 
-function consoleText(identity: string, balance: string): string {
-  return `Any Router\n控制台\nL\n${identity}\n👋晚上好，${identity}\n账户数据\n当前余额\n$${balance}\n历史消耗\n$1236.94`;
+function consoleText(_identity: string, balance: string): string {
+  return `Any Router\n控制台\n概览\n历史使用情况\n$1236.94\n剩余额度\n正常\n$${balance}`;
 }
+
+const identityByInstance: Record<string, string> = {
+  [edge6.instance_id]: "linuxdo_85789",
+  [edgeP16.instance_id]: "linuxdo_85219",
+};
 
 /** 按实例返回对应账号的页面正文，模拟"每个 Profile 登录着不同站点账号"。 */
 const pageByInstance: Record<string, string> = {
@@ -71,7 +76,9 @@ function runner(options: ScriptOptions = {}): Runner {
     if (args[0] === "session" && args[1] === "stop") return { stdout: "", exitCode: 0 };
     if (args[0] === "navigate") return { stdout: "reached=load", exitCode: 0 };
     if (args[0] === "evaluate") {
-      return { stdout: JSON.stringify({ ok: true, tab_id: 7, value: (options.pages ?? pageByInstance)[currentInstance] ?? "" }), exitCode: 0 };
+      const value = args[1]?.includes("localStorage")
+        ? identityByInstance[currentInstance] ?? "" : (options.pages ?? pageByInstance)[currentInstance] ?? "";
+      return { stdout: JSON.stringify({ ok: true, tab_id: 7, value }), exitCode: 0 };
     }
     throw new Error(`unexpected args: ${args.join(" ")}`);
   };

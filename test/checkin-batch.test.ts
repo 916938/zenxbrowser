@@ -718,14 +718,15 @@ const anyAccounts: Account[] = [
   { alias: "beta", instanceId: "bbbb2222", expectedIdentity: "github_2", boundAt: "2026-09-13T00:00:00Z" },
 ];
 
-const ANY_CONSOLE = `Any Router\n控制台\nL\nlinuxdo_1\n晚上好，linuxdo_1\n账户数据\n当前余额\n$100.00\n历史消耗\n$10.00`;
+const ANY_CONSOLE = `Any Router\n控制台\n概览\n历史使用情况\n$10.00\n剩余额度\n正常\n$100.00`;
 
 /** AnyRouter 会 navigate + evaluate，AgentRouter 那条路径继续用通用 runner。 */
 function anyRunner(): Runner {
   return (args, options) => {
     if (args[0] === "navigate") return Promise.resolve({ stdout: "reached=load", exitCode: 0 });
     if (args[0] === "evaluate") {
-      return Promise.resolve({ stdout: JSON.stringify({ ok: true, tab_id: 7, value: ANY_CONSOLE }), exitCode: 0 });
+      const value = args[1]?.includes("localStorage") ? "linuxdo_1" : ANY_CONSOLE;
+      return Promise.resolve({ stdout: JSON.stringify({ ok: true, tab_id: 7, value }), exitCode: 0 });
     }
     return runner(args, options);
   };

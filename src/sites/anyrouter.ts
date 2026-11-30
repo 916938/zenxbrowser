@@ -2,9 +2,9 @@
  * AnyRouter 站点适配器 —— 签到只需刷新控制台页面，无需退出重登。
  *
  * 与 AgentRouter 的关键差异：
- * - 无签到按钮、无 toast 提示，签到在页面加载时自动完成
+ * - 新版入口是 /dashboard/overview；账号资料由页面 localStorage 提供
  * - 公告是常驻区块（非弹窗），无需关闭
- * - 余额/消耗文案格式与 AgentRouter 相同
+ * - 新版余额/消耗为“剩余额度”与“历史使用情况”
  */
 
 import type { ReadableSite } from "./readable.ts";
@@ -35,22 +35,35 @@ function greetingIdentity(text: PageText): string | null {
   return match ? match[1] : null;
 }
 
+/** 新版将当前登录用户保存在 localStorage.user；只取用户名，绝不读取访问令牌。 */
+export function readUserIdentityScript(): string {
+  return `(() => {
+    try {
+      const user = JSON.parse(localStorage.getItem("user") || "null");
+      return user && typeof user.username === "string" ? user.username : "";
+    } catch { return ""; }
+  })()`;
+}
+
 export const anyRouter: AnyRouterAdapter = {
   id: "anyrouter",
   name: "AnyRouter",
   domain: "anyrouter.top",
   origin: "https://anyrouter.top",
-  consoleUrl: "https://anyrouter.top/console",
+  consoleUrl: "https://anyrouter.top/dashboard/overview",
   dailyCredit: 25,
-  // 控制台正文比 AgentRouter 长（常驻公告区占了一大段），4000 会把余额截掉。
+  // 新版概览公告较多，正文读取上限不能截掉前面的余额与消耗。
   textLimit: 6000,
+  readIdentityScript: readUserIdentityScript,
   parse: {
     balance: (text) =>
+      money(/剩余额度\s*(?:正常\s*)?\$([\d,]+(?:\.\d+)?)/.exec(text)) ??
       money(/当前余额\s*\$([\d,]+(?:\.\d+)?)/.exec(text)) ??
-      money(/\bCurrent balance\s*\$([\d,]+(?:\.\d+)?)/i.exec(text)),
+      money(/\b(?:Remaining quota|Current balance)\s*(?:Normal\s*)?\$([\d,]+(?:\.\d+)?)/i.exec(text)),
     totalSpent: (text) =>
+      money(/历史使用情况\s*\$([\d,]+(?:\.\d+)?)/.exec(text)) ??
       money(/历史消耗\s*\$([\d,]+(?:\.\d+)?)/.exec(text)) ??
-      money(/\bConsumption\s*\$([\d,]+(?:\.\d+)?)/i.exec(text)),
+      money(/\b(?:Historical usage|Consumption)\s*\$([\d,]+(?:\.\d+)?)/i.exec(text)),
   },
   classify: {
     loggedIn: (text) =>
@@ -62,6 +75,7 @@ export const anyRouter: AnyRouterAdapter = {
     loggedOut: (text) =>
       greetingIdentity(text) === null &&
       (/(?:使用\s*(?:GitHub|LinuxDO)\s*继续|Continue with (?:GitHub|LinuxDO))/.test(text) ||
+        /(?:用户名或电子邮件|没有账号？|Username or Email|Forgot password)/.test(text) ||
         /(?:^|\s)(?:登\s*录|注册|Sign in|Log in)(?:\s|$)/.test(text)),
     manualIntervention: (text) => {
       for (const pattern of ["Sign in to GitHub", "Authorize", "Two-factor", "Verify", "device verification"]) {
@@ -77,7 +91,7 @@ export const anyRouter: AnyRouterAdapter = {
      */
     alreadyCheckedIn: () => false,
   },
-  // 问候语能精确取出身份，优先按它判等；取不到（页面未渲染完）再退回子串包含。
+  // 正文路径保留旧版兼容；新版由 readIdentityScript 精确核对 localStorage 用户名。
   identityMatches: (text, expectedIdentity) => {
     const found = greetingIdentity(text);
     return found !== null ? found === expectedIdentity : text.includes(expectedIdentity);

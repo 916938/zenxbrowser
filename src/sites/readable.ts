@@ -13,6 +13,7 @@
 
 export type PageText = string;
 
+
 /** 只读观察所需的站点能力交集。两个站点的适配器都满足它。 */
 export type ReadableSite = {
   /** 稳定标识，同时是账本 alias 的站点后缀（见 db.ts 的 ledgerAliasOf）。 */
@@ -27,6 +28,8 @@ export type ReadableSite = {
    * （AgentRouter 4000 够用，AnyRouter 的公告区很长，需要 6000）。
    */
   textLimit: number;
+  /** 可选的账号身份读取脚本；只返回用户名，不读取或返回访问令牌。 */
+  readIdentityScript?: () => string;
   parse: {
     /** "当前余额 $X"；页面没渲染出来返回 null（不算失败）。 */
     balance: (text: PageText) => number | null;

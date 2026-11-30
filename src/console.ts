@@ -106,11 +106,19 @@ export async function readConsoleState(
     });
     remaining();
     const text = parseEvaluate(evaluate.stdout);
+    let identityMatch = site.identityMatches(text, expectedIdentity);
+    if (site.readIdentityScript && !site.classify.loggedOut(text)) {
+      const identityReply = await run(["evaluate", site.readIdentityScript(), "--json", "--session", sessionId], {
+        timeoutMs: Math.min(60_000, remaining()), env: { BSK_BROWSER_WAIT_MS: "0" },
+      });
+      remaining();
+      identityMatch = parseEvaluate(identityReply.stdout) === expectedIdentity;
+    }
     const manual = site.classify.manualIntervention(text);
     const state: ConsoleState = {
       text,
       login: manual ? "manual_intervention" : site.classify.loggedOut(text) ? "logged_out" : "logged_in",
-      identityMatch: site.identityMatches(text, expectedIdentity),
+      identityMatch,
       balance: extractBalance(text, site),
       totalSpent: extractTotalSpent(text, site),
       siteCheckedIn: site.classify.alreadyCheckedIn(text),

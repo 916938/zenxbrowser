@@ -186,8 +186,8 @@ node src/cli.ts accounts anyrouter-checkin edge-6
 
 1. 前置检查：浏览器在线、为 Edge、协议受支持，否则直接返回（报 `OFFLINE` / `WRONG_BROWSER` / `UNSUPPORTED_PROTOCOL`），不启动任何窗口
 2. 当天账本已有到账记录 → 直接跳过（`skipped: "already_credited_today"`），不重复刷新
-3. 创建隔离 session，导航到 <https://anyrouter.top/console>（**这一步就是签到动作**）
-4. 等待页面渲染后读正文，**核对登录身份**与绑定的 AnyRouter 身份一致；不一致立即停止，报 `IDENTITY_MISMATCH`
+3. 创建隔离 session，导航到 <https://anyrouter.top/dashboard/overview>（**这一步就是签到动作**）
+4. 等待页面渲染后读正文与页面账号资料，**核对登录身份**与绑定的 AnyRouter 身份一致；新版折叠菜单不显示用户名，故读取 `localStorage.user.username` 精确比对，不读取访问令牌。不一致或取不到用户名立即停止，报 `IDENTITY_MISMATCH`；登录页明确报 `LOGGED_OUT`
 5. 读当前余额，与"今天开始前"的基线对比，增长 ≥ $25 即确认到账
 6. 结果写入账本，隔离窗口必定回收
 
@@ -224,7 +224,7 @@ node src/cli.ts accounts recheck edge-6 --site anyrouter       # 复查 AnyRoute
 要点：
 
 - **snapshot 按站点各采一次**：账号在哪些站点绑了身份就采哪些（AgentRouter 取 `expected-identity`，AnyRouter 取 `bind-anyrouter` 的身份），各写一条独立记录（`<别名>` / `<别名>@anyrouter`）。返回值是**数组**（每站一条），顶层给 `total` / `saved`。
-- **身份按站点取**：拿错站点的身份会把正常页面判成 `IDENTITY_MISMATCH`，所以适配器各自提供 `identityMatches`——AgentRouter 用子串包含（VOM 会把身份拆成多个节点），AnyRouter 用问候语精确比对。
+- **身份按站点取**：拿错站点的身份会把正常页面判成 `IDENTITY_MISMATCH`，所以适配器各自提供 `identityMatches`——AgentRouter 用子串包含（VOM 会把身份拆成多个节点），AnyRouter 新版额外从页面账号资料读取用户名精确比对。
 - **`recheck --site`** 默认 `agentrouter`（既有行为不变）；指定的站点没绑身份时报 `SITE_NOT_BOUND`，站点 id 拼错报 `INVALID_SITE`。
 - **每日额度取适配器的 `dailyCredit`**，不再是写死的 25——将来接额度不同的站点不会静默算错。
 - **AnyRouter 没有"今日已签到"提示**（站点压根不显示），所以它的 `alreadyCheckedIn` 恒为 false，到账只能靠账本 + 余额基线判断。
