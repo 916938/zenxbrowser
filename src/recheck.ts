@@ -237,6 +237,7 @@ export async function recheckAccount(
     const { start, end } = todayUtcRange(new Date(now()));
     let creditedToday = false;
     let baselineBalance: number | null = null;
+    let baselineFresh = false;
     let baselineTotalSpent: number | null = null;
     let spentDelta: number | null = null;
     try {
@@ -244,6 +245,7 @@ export async function recheckAccount(
       creditedToday = hasCreditedBetween(ledgerAlias, start, end, dbFile);
       const latest = lastBalancePointBefore(ledgerAlias, start, dbFile);
       baselineBalance = latest?.balance ?? null;
+      baselineFresh = latest !== null && now() - Date.parse(latest.time) <= MAX_BASELINE_AGE_MS;
       /**
        * Δ消耗只在"配对观测点"上成立，因此要求扫到的快照同时满足两条：
        * 1) 它就是最新的余额观测点（之后没有更晚的签到记录/快照）——否则两者之间
@@ -277,19 +279,8 @@ export async function recheckAccount(
     const creditDelta = balanceDelta === null
       ? null
       : Math.round((balanceDelta + (spentDelta ?? 0)) * 100) / 100;
-    /**
-     * 裸余额差为正，本身就是"今天发过钱"的证据。
-     *
-     * 基线取的是**今天开始前**，区间内余额只有两个来源：发放（+）与消耗（−），
-     * 而消耗只会让余额变小。所以净增 > 0 只可能来自今天的发放，被消耗盖掉多少
-     * 并不改变这个结论——不需要凑到每日额度。
-     * 站点每天只发固定一笔（site.dailyCredit），因此"发了"就等于"今日额度已到账"。
-     * 实测 edge-9（2026-10-07）：发放 25、当天消耗 14.68、净增只剩 10.32，
-     * 按"必须 ≥ 25"判就是 not_credited，而钱确实在账上。
-     * 误判上限是"当天有人手动充过值"，那时账本同样会记成今日到账——与"签到发放"
-     * 在余额口径上本就不可区分，可接受。
-     */
-    const netGain = balanceDelta !== null && balanceDelta > 0;
+    // 配对消耗抵扣后净增为正即可确认；随机奖励或当天有消费时不能要求达到固定额度。
+    const netGain = baselineFresh && creditDelta !== null && creditDelta > 0;
 
     if (state.login === "manual_intervention") {
       return {
@@ -321,10 +312,7 @@ export async function recheckAccount(
       };
     }
 
-    // 三条证据任一成立即算到账。gained 放宽为"净增为正"：要求净增达到每日额度
-    // 等于要求当天零消耗（见 netGain 的说明），会把真实到账判成未到账。
-    const gained = creditDelta !== null && (creditDelta >= site.dailyCredit || netGain);
-    if (creditedToday || siteCheckedIn || gained) {
+    if (creditedToday || siteCheckedIn || netGain) {
       const source = creditedToday ? "账本今日已有到账记录" : siteCheckedIn ? "站点显示今日已签到" : "余额相对基线已增长";
       return {
         ...base, ok: true, connection, login: "logged_in", identityMatch: true,
@@ -341,7 +329,9 @@ export async function recheckAccount(
       verdict: "not_credited",
       note: balanceDelta === null
         ? "未发现到账证据（缺少发放前余额基准，无法比较增量）；可重试签到，或次日再看余额趋势。"
-        : "未发现到账证据：账本今日无到账记录、站点未显示已签到，余额相对今天开始前也没有净增（只有消耗没有发放）。可重试签到。",
+        : !baselineFresh
+          ? "发放前余额基准已超过 48 小时，历史增长不能证明今日到账；请核对站点签到状态。"
+          : "未发现到账证据：账本今日无到账记录、站点未显示已签到，余额相对今天开始前也没有净增（只有消耗没有发放）。可重试签到。",
     };
   }
 

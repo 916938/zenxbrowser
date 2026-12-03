@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { anyRouter } from "../src/sites/anyrouter.ts";
-import { anyrouterCheckin } from "../src/anyrouter-checkin.ts";
+import { anyrouterCheckin, anyRouterDomClickScript, findAnyRouterCheckinButton } from "../src/anyrouter-checkin.ts";
 import { insertCheckin, insertSnapshot, listCheckins, listSnapshots } from "../src/db.ts";
 import { ZenxError } from "../src/core.ts";
 import type { Browser, Runner } from "../src/core.ts";
@@ -49,7 +50,22 @@ $5121.77
 近 24 小时消耗
 $0`;
 
-const CONSOLE_OTHER_USER = CONSOLE_LOGGED_IN;
+const PROFILE_LOGGED_IN = `Any Router
+控制台
+个人资料
+linuxdo_85789
+当前余额
+$5,121.77
+剩余配额
+总用量
+$1,236.94
+总消耗额度
+每日签到
+立即签到
+每日签到可获得随机额度奖励
+每日仅可签到一次，请勿重复签到`;
+const READY_OBSERVATION = '@vom 1\nL1 page\n  @e31 button "每日签到 每日签到可获得随机额度奖励"\n  @e32 button "立即签到"';
+const CHECKED_OBSERVATION = '@vom 1\nL1 page\n  @e28 button "每日签到 已签到 每日签到可获得随机额度奖励"\n  @e29 button "已签到" [disabled]';
 
 type ScriptOptions = {
   text?: string;
@@ -59,10 +75,23 @@ type ScriptOptions = {
   startExitCode?: number;
   stopExitCode?: number;
   evaluateStdout?: string;
+  evaluateExitCode?: number;
   pageIdentity?: string | null;
+  afterIdentity?: string | null;
+  observation?: string;
+  afterObservation?: string;
+  beforeText?: string;
+  afterText?: string;
+  clickExitCode?: number;
+  visible?: boolean;
+  domClicked?: boolean;
+  creditedBySite?: boolean;
+  reward?: number;
 };
 
 function runner(options: ScriptOptions = {}): Runner {
+  let clicked = false;
+  let navigations = 0;
   return async (args) => {
     options.calls?.push(args);
     if (args[0] === "browsers") return { stdout: JSON.stringify(options.browsers ?? [edge]), exitCode: 0 };
@@ -70,14 +99,37 @@ function runner(options: ScriptOptions = {}): Runner {
       return { stdout: JSON.stringify({ session_id: "abcd" }), exitCode: options.startExitCode ?? 0 };
     }
     if (args[0] === "session" && args[1] === "stop") return { stdout: "", exitCode: options.stopExitCode ?? 0 };
-    if (args[0] === "navigate") return { stdout: "reached=load", exitCode: options.navigateExitCode ?? 0 };
+    if (args[0] === "navigate") {
+      navigations++;
+      return { stdout: "reached=load", exitCode: options.navigateExitCode ?? 0 };
+    }
+    if (args[0] === "observe") return {
+      stdout: clicked
+        ? options.afterObservation ?? (options.creditedBySite === false ? READY_OBSERVATION : `${CHECKED_OBSERVATION}\n  StaticText "签到成功！获得 $${options.reward ?? 25}"`)
+        : options.observation ?? READY_OBSERVATION,
+      exitCode: 0,
+    };
+    if (args[0] === "click") {
+      clicked = true;
+      return { stdout: "click ok", exitCode: options.clickExitCode ?? 0 };
+    }
     if (args[0] === "evaluate") {
-      const value = args[1]?.includes("localStorage")
-        ? options.pageIdentity === null ? "" : options.pageIdentity ?? account.anyrouterIdentity
-        : options.text ?? CONSOLE_LOGGED_IN;
+      let value: unknown;
+      if (args[1]?.includes("visibilityState")) value = { visible: options.visible ?? true };
+      else if (args[1]?.includes("button.click()")) {
+        clicked = options.domClicked ?? true;
+        value = { clicked };
+      } else if (args[1] === anyRouter.readCheckinIdentityScript()) {
+        const identity = clicked && options.afterIdentity !== undefined ? options.afterIdentity : options.pageIdentity;
+        value = identity === null ? "" : identity ?? account.anyrouterIdentity;
+      } else {
+        value = clicked && navigations > 1
+          ? options.afterText ?? options.text ?? PROFILE_LOGGED_IN
+          : options.beforeText ?? options.text ?? PROFILE_LOGGED_IN;
+      }
       return {
         stdout: options.evaluateStdout ?? JSON.stringify({ ok: true, tab_id: 7, value }),
-        exitCode: 0,
+        exitCode: options.evaluateExitCode ?? 0,
       };
     }
     throw new Error(`unexpected args: ${args.join(" ")}`);
@@ -104,9 +156,60 @@ test("balance 读取当前余额", () => {
   assert.equal(anyRouter.parse.balance("没有余额信息"), null);
 });
 
-test("totalSpent 读取历史消耗", () => {
+test("totalSpent 读取历史消耗及资料页总用量", () => {
   assert.equal(anyRouter.parse.totalSpent(CONSOLE_LOGGED_IN), 1236.94);
+  assert.equal(anyRouter.parse.balance(PROFILE_LOGGED_IN), 5121.77);
+  assert.equal(anyRouter.parse.totalSpent(PROFILE_LOGGED_IN), 1236.94);
+  assert.equal(anyRouter.parse.totalSpent("总用量\n$1,552.81\n总消耗额度"), 1552.81);
+  assert.equal(anyRouter.parse.totalSpent("Total usage $1,552.81"), 1552.81);
   assert.equal(anyRouter.parse.totalSpent("没有消耗信息"), null);
+});
+
+test("解析签到成功的实际奖励，不把累计获得当作本次奖励", () => {
+  assert.equal(anyRouter.parse.checkinReward('StaticText "签到成功！获得 $7.25"'), 7.25);
+  assert.equal(anyRouter.parse.checkinReward("Check-in successful! Received $3.50"), 3.5);
+  assert.equal(anyRouter.parse.checkinReward("本月获得 $25 累计获得 $125"), null);
+  assert.equal(anyRouter.classify.checkinSucceeded("每日签到可获得随机额度奖励"), false);
+});
+
+test("资料页公开用户名读取限定本站 /profile，缺失不猜测", () => {
+  const script = anyRouter.readCheckinIdentityScript();
+  const location = { origin: anyRouter.origin, pathname: "/profile" };
+  assert.equal(runInNewContext(script, { location, document: { querySelector: () => ({ textContent: " linuxdo_85789 " }) } }), account.anyrouterIdentity);
+  assert.equal(runInNewContext(script, { location, document: { querySelector: () => null } }), "");
+  assert.equal(runInNewContext(script, { location: { ...location, pathname: "/login" } }), "");
+  assert.equal(runInNewContext(script, { location: { ...location, origin: "https://example.com" } }), "");
+  assert.doesNotMatch(script, /localStorage|sessionStorage|cookie|token/);
+});
+
+test("签到按钮按完整标签匹配，忽略标题、禁用和多个按钮不乱选", () => {
+  assert.deepEqual(findAnyRouterCheckinButton(READY_OBSERVATION), { ref: "@e32", label: "立即签到", disabled: false });
+  assert.equal(findAnyRouterCheckinButton(CHECKED_OBSERVATION), null);
+  assert.equal(findAnyRouterCheckinButton('@e31 button "每日签到 每日签到可获得随机额度奖励"'), null);
+  assert.equal(findAnyRouterCheckinButton('@e1 link "立即签到"'), null);
+  assert.deepEqual(findAnyRouterCheckinButton('@e32 button "立即签到" [disabled]'), { ref: "@e32", label: "立即签到", disabled: true });
+  assert.throws(() => findAnyRouterCheckinButton(`${READY_OBSERVATION}\n@e33 button "签到"`), (error: unknown) => error instanceof ZenxError && error.code === "ANYROUTER_CHECKIN_BUTTON_AMBIGUOUS");
+});
+
+test("隐藏窗口 DOM 通道只点击一个可用按钮一次", () => {
+  let clicks = 0;
+  const button = (label: string, disabled = false, hidden = false) => ({
+    textContent: label, disabled, hidden,
+    getAttribute: () => null,
+    getClientRects: () => hidden ? [] : [{}],
+    click: () => { clicks++; },
+  });
+  const run = (nodes: ReturnType<typeof button>[], pathname = "/profile") => runInNewContext(anyRouterDomClickScript("立即签到"), {
+    location: { origin: anyRouter.origin, pathname },
+    document: { querySelectorAll: () => nodes },
+    getComputedStyle: () => ({ display: "block", visibility: "visible" }),
+  });
+  assert.equal(run([button("每日签到 每日签到可获得随机额度奖励"), button("立即签到"), button("立即签到", false, true)]).clicked, true);
+  assert.equal(clicks, 1);
+  assert.equal(run([button("立即签到", true)]).clicked, false);
+  assert.equal(run([button("立即签到"), button("立即签到")]).clicked, false);
+  assert.equal(run([button("立即签到")], "/login").clicked, false);
+  assert.equal(clicks, 1);
 });
 
 test("identity 旧问候语兼容；新版身份读取脚本不访问令牌", () => {
@@ -126,13 +229,14 @@ test("loggedIn 认控制台与问候语", () => {
 test("适配器元数据", () => {
   assert.equal(anyRouter.domain, "anyrouter.top");
   assert.equal(anyRouter.consoleUrl, "https://anyrouter.top/dashboard/overview");
+  assert.equal(anyRouter.checkinUrl, "https://anyrouter.top/profile");
 });
 
 // ---------------------------------------------------------------------------
 // 签到流程
 // ---------------------------------------------------------------------------
 
-test("签到成功：导航+核对身份+读到余额", async (t) => {
+test("签到成功：资料页核对身份、只点击一次并重新读余额", async (t) => {
   const { home, dbFile } = await temporary(t);
   const calls: string[][] = [];
   const result = await anyrouterCheckin(home, runner({ calls }), "edge-6", 60_000, {
@@ -142,14 +246,18 @@ test("签到成功：导航+核对身份+读到余额", async (t) => {
   assert.equal(result.alias, "edge-6");
   assert.equal(result.identity, "linuxdo_85789");
   assert.equal(result.balanceAfter, 5121.77);
-  // 首次签到没有基线，无法确认到账，但不算失败
-  assert.equal(result.checkinCredited, false);
+  assert.equal(result.checkinCredited, true, "首次没有基线也能通过站点成功状态确认");
+  assert.equal(result.siteCheckedIn, true);
+  assert.equal(result.checkinReward, 25);
   assert.equal(result.balanceBefore, null);
-
-  // 导航目标必须是 AnyRouter 控制台
-  const navigate = calls.find((c) => c[0] === "navigate");
-  assert.ok(navigate?.includes("https://anyrouter.top/dashboard/overview"));
-  // 隔离窗口必定回收
+  assert.equal(result.creditDelta, null, "不把奖励金额伪造成余额增量");
+  assert.equal(result.snapshot?.status, "saved");
+  assert.deepEqual(calls.filter((c) => c[0] === "navigate").map((c) => c[1]), [anyRouter.checkinUrl, anyRouter.checkinUrl]);
+  assert.equal(calls.filter((c) => c[0] === "click").length, 1);
+  const checkin = listCheckins({ alias: "edge-6@anyrouter" }, dbFile)[0];
+  const snapshot = listSnapshots({ alias: "edge-6@anyrouter" }, dbFile)[0];
+  assert.equal(checkin.time, snapshot.time);
+  assert.equal(checkin.credited, true);
   assert.ok(calls.some((c) => c[0] === "session" && c[1] === "stop"));
 });
 
@@ -164,26 +272,154 @@ test("账本记在 <别名>@anyrouter 下，与 AgentRouter 分开", async (t) =
   assert.equal(listCheckins({ alias: "edge-6" }, dbFile).length, 0);
 });
 
-test("身份不符立即停止，不写成功记录", async (t) => {
+test("身份不符立即停止，不点击或写成功快照", async (t) => {
   const { home, dbFile } = await temporary(t);
+  const calls: string[][] = [];
   await rejectsWithCode(
-    anyrouterCheckin(home, runner({ text: CONSOLE_OTHER_USER, pageIdentity: "linuxdo_99999" }), "edge-6", 60_000, { sleep: noSleep, dbFile }),
+    anyrouterCheckin(home, runner({ calls, pageIdentity: "linuxdo_99999" }), "edge-6", 60_000, { sleep: noSleep, dbFile }),
     "IDENTITY_MISMATCH",
   );
-  // 失败也要留痕
   const rows = listCheckins({ alias: "edge-6@anyrouter" }, dbFile);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].ok, false);
   assert.equal(rows[0].errorCode, "IDENTITY_MISMATCH");
+  assert.ok(!calls.some((args) => args[0] === "click"));
+  assert.equal(listSnapshots({ alias: "edge-6@anyrouter" }, dbFile).length, 0);
 });
 
-test("新版折叠菜单不显示用户名时从页面账号资料核对", async (t) => {
+test("签到从资料页公开用户名核对，不访问账号存储", async (t) => {
   const { home, dbFile } = await temporary(t);
   const calls: string[][] = [];
   const result = await anyrouterCheckin(home, runner({ calls }), "edge-6", 60_000, { sleep: noSleep, dbFile });
   assert.equal(result.ok, true);
-  assert.ok(calls.some((args) => args[0] === "evaluate" && args[1]?.includes("localStorage")));
+  assert.ok(calls.some((args) => args[0] === "evaluate" && args[1] === anyRouter.readCheckinIdentityScript()));
+  assert.ok(!calls.some((args) => args[0] === "evaluate" && /localStorage|sessionStorage|cookie|access_token/.test(args[1])));
+  const click = calls.findIndex((args) => args[0] === "click");
+  const identity = calls.findIndex((args) => args[1] === anyRouter.readCheckinIdentityScript());
+  assert.ok(identity >= 0 && identity < click);
 });
+
+test("按钮点击后成功提示使用新余额快照，不保留点击前的旧读数", async (t) => {
+  const { home, dbFile } = await temporary(t);
+  const beforeText = PROFILE_LOGGED_IN.replace("5,121.77", "5,096.77");
+  const result = await anyrouterCheckin(home, runner({ beforeText, afterText: PROFILE_LOGGED_IN }), "edge-6", 60_000, { sleep: noSleep, dbFile });
+  assert.equal(result.balanceAfter, 5121.77);
+  const snapshot = listSnapshots({ alias: "edge-6@anyrouter" }, dbFile)[0];
+  assert.equal(snapshot.balance, 5121.77);
+  assert.equal(snapshot.totalSpent, 1236.94);
+});
+
+test("点击后通知消失时通过只读重载获取持久已签到状态", async (t) => {
+  const { home, dbFile } = await temporary(t);
+  const calls: string[][] = [];
+  const afterText = PROFILE_LOGGED_IN.replace("立即签到", "已签到");
+  const result = await anyrouterCheckin(home, runner({ calls, creditedBySite: false, afterText }), "edge-6", 60_000, { sleep: noSleep, dbFile });
+  assert.equal(result.ok, true);
+  assert.equal(result.siteCheckedIn, true);
+  assert.equal(result.checkinReward, null);
+  assert.equal(calls.filter((args) => args[0] === "click").length, 1);
+  assert.equal(calls.filter((args) => args[0] === "navigate").length, 2);
+});
+
+for (const force of [false, true]) {
+  test(`页面已签到不再点击且补记账本：force=${force}`, async (t) => {
+    const { home, dbFile } = await temporary(t);
+    const calls: string[][] = [];
+    const result = await anyrouterCheckin(home, runner({ calls, observation: CHECKED_OBSERVATION }), "edge-6", 60_000, { sleep: noSleep, dbFile, force });
+    assert.equal(result.ok, true);
+    assert.equal(result.checkinCredited, true);
+    assert.equal(result.skipped, "already_checked_in");
+    assert.equal(result.checkinReward, null);
+    assert.ok(!calls.some((args) => args[0] === "click" || args[1]?.includes("button.click()")));
+    assert.equal(calls.filter((args) => args[0] === "navigate").length, 1);
+    assert.equal(listCheckins({ alias: "edge-6@anyrouter" }, dbFile)[0].credited, true);
+    assert.equal(result.snapshot?.status, "saved");
+  });
+}
+
+for (const scenario of [
+  { name: "missing", observation: '@vom 1\n  @e31 button "每日签到 每日签到可获得随机额度奖励"', code: "ANYROUTER_CHECKIN_BUTTON_NOT_FOUND" },
+  { name: "disabled", observation: '@vom 1\n  @e32 button "立即签到" [disabled]', code: "ANYROUTER_CHECKIN_BUTTON_DISABLED" },
+  { name: "ambiguous", observation: `${READY_OBSERVATION}\n  @e33 button "签到"`, code: "ANYROUTER_CHECKIN_BUTTON_AMBIGUOUS" },
+  { name: "invalid-observation", observation: "error: observation failed", code: "SESSION_OBSERVE_FAILED" },
+]) {
+  test(`签到按钮异常不点击且回收会话：${scenario.name}`, async (t) => {
+    const { home, dbFile } = await temporary(t);
+    const calls: string[][] = [];
+    await rejectsWithCode(anyrouterCheckin(home, runner({ calls, observation: scenario.observation }), "edge-6", 60_000, { sleep: noSleep, dbFile }), scenario.code);
+    assert.ok(!calls.some((args) => args[0] === "click"));
+    assert.ok(calls.some((args) => args[0] === "session" && args[1] === "stop"));
+    assert.equal(listCheckins({ alias: "edge-6@anyrouter" }, dbFile)[0].ok, false);
+    assert.equal(listSnapshots({ alias: "edge-6@anyrouter" }, dbFile).length, 0);
+  });
+}
+
+for (const scenario of [
+  { name: "visible", options: { clickExitCode: 4 } },
+  { name: "hidden", options: { visible: false, domClicked: false } },
+]) {
+  test(`点击失败不重试：${scenario.name}`, async (t) => {
+    const { home, dbFile } = await temporary(t);
+    const calls: string[][] = [];
+    await rejectsWithCode(anyrouterCheckin(home, runner({ calls, ...scenario.options }), "edge-6", 60_000, { sleep: noSleep, dbFile }), "ANYROUTER_CHECKIN_CLICK_FAILED");
+    assert.equal(calls.filter((args) => args[0] === "click" || args[1]?.includes("button.click()")).length, 1);
+    assert.equal(listCheckins({ alias: "edge-6@anyrouter" }, dbFile)[0].ok, false);
+    assert.ok(calls.some((args) => args[0] === "session" && args[1] === "stop"));
+  });
+}
+
+test("隐藏窗口通过 DOM 单次签到并确认站点成功", async (t) => {
+  const { home, dbFile } = await temporary(t);
+  const calls: string[][] = [];
+  const result = await anyrouterCheckin(home, runner({ calls, visible: false, reward: 7.25 }), "edge-6", 60_000, { sleep: noSleep, dbFile });
+  assert.equal(result.ok, true);
+  assert.equal(result.checkinReward, 7.25);
+  assert.ok(!calls.some((args) => args[0] === "click"));
+  assert.equal(calls.filter((args) => args[1]?.includes("button.click()")).length, 1);
+});
+
+test("无成功提示、无已签到状态且缺基线时明确失败，不以 click ok 充当签到", async (t) => {
+  const { home, dbFile } = await temporary(t);
+  const calls: string[][] = [];
+  const result = await anyrouterCheckin(home, runner({ calls, creditedBySite: false }), "edge-6", 60_000, { sleep: noSleep, dbFile });
+  assert.equal(result.ok, false);
+  assert.equal(result.checkinCredited, false);
+  assert.equal(result.code, "ANYROUTER_CHECKIN_UNCONFIRMED");
+  assert.equal(calls.filter((args) => args[0] === "click").length, 1);
+  assert.equal(listCheckins({ alias: "edge-6@anyrouter" }, dbFile)[0].credited, false);
+  assert.equal(result.snapshot?.status, "saved", "失败但身份已确认的读数仍保存，避免基线断档");
+});
+
+for (const text of [
+  PROFILE_LOGGED_IN.replace("$5,121.77", "$0"),
+  PROFILE_LOGGED_IN.replace("总用量\n$1,236.94", "总用量"),
+]) {
+  test(`不完整读数不得冒充有效快照：${text.includes("$0") ? "zero-balance" : "missing-spent"}`, async (t) => {
+    const { home, dbFile } = await temporary(t);
+    const result = await anyrouterCheckin(home, runner({ text }), "edge-6", 60_000, { sleep: noSleep, dbFile });
+    assert.equal(result.ok, true, "站点成功状态与快照完整性独立");
+    assert.equal(result.snapshot?.status, "incomplete");
+    const snapshot = listSnapshots({ alias: "edge-6@anyrouter" }, dbFile)[0];
+    assert.equal(snapshot.ok, false);
+    assert.equal(snapshot.errorCode, "SNAPSHOT_INCOMPLETE");
+  });
+}
+
+test("成功后身份变化也不写成功快照或到账记录", async (t) => {
+  const { home, dbFile } = await temporary(t);
+  await rejectsWithCode(anyrouterCheckin(home, runner({ afterIdentity: "linuxdo_99999" }), "edge-6", 60_000, { sleep: noSleep, dbFile }), "IDENTITY_MISMATCH");
+  assert.equal(listSnapshots({ alias: "edge-6@anyrouter" }, dbFile).length, 0);
+  assert.equal(listCheckins({ alias: "edge-6@anyrouter" }, dbFile)[0].ok, false);
+});
+
+for (const options of [{ evaluateStdout: '{"ok":false,"error":"failed"}' }, { evaluateExitCode: 3 }]) {
+  test("页面求值失败不得继续点击", async (t) => {
+    const { home, dbFile } = await temporary(t);
+    const calls: string[][] = [];
+    await rejectsWithCode(anyrouterCheckin(home, runner({ calls, ...options }), "edge-6", 60_000, { sleep: noSleep, dbFile }), "EVAL_FAILED");
+    assert.ok(!calls.some((args) => args[0] === "click"));
+  });
+}
 
 test("页面账号资料缺失仍拒绝签到，不凭正文猜身份", async (t) => {
   const { home, dbFile } = await temporary(t);
@@ -262,6 +498,7 @@ test("有基线且余额增长达到额度时确认到账", async (t) => {
 
 for (const scenario of [
   { name: "净余额下降但加回消耗到账25", spent: 1366.55, credit: 25, credited: true },
+  { name: "随机奖励小于25且余额下降仍确认到账", spent: 1348.8, credit: 7.25, credited: true },
   { name: "只有消耗没有发放", spent: 1341.55, credit: 0, credited: false },
   { name: "累计消耗回退不产生假到账", spent: 1200, credit: -72.25, credited: false },
 ]) {
@@ -272,11 +509,12 @@ for (const scenario of [
     insertSnapshot({ time, alias: "edge-6@anyrouter", instanceId: edge.instance_id,
       identity: account.anyrouterIdentity, balance: 5114.41, totalSpent: 1269.3, ok: true, errorCode: null }, dbFile);
     const text = CONSOLE_LOGGED_IN.replace("5121.77", "5042.16").replace("1236.94", String(scenario.spent));
-    const result = await anyrouterCheckin(home, runner({ text }), "edge-6", 60_000, { sleep: noSleep, dbFile });
+    const result = await anyrouterCheckin(home, runner({ text, creditedBySite: false }), "edge-6", 60_000, { sleep: noSleep, dbFile });
     assert.equal(result.balanceBefore, 5114.41);
     assert.equal(result.balanceAfter, 5042.16);
     assert.equal(result.creditDelta, scenario.credit);
     assert.equal(result.checkinCredited, scenario.credited);
+    assert.equal(result.ok, scenario.credited);
     const checkin = listCheckins({ alias: "edge-6@anyrouter" }, dbFile)[0];
     const snapshot = listSnapshots({ alias: "edge-6@anyrouter" }, dbFile)[0];
     assert.equal(checkin.time, snapshot.time, "同次观测的签到和快照必须共用时间戳，供次日配对");
@@ -294,7 +532,8 @@ for (const kind of ["stale", "newer-checkin", "missing-spent"] as const) {
       alias: "edge-6@anyrouter", instanceId: edge.instance_id, identity: account.anyrouterIdentity,
       ok: true, balanceBefore: null, balanceAfter: 5114.41, credited: false, errorCode: null }, dbFile);
     const text = CONSOLE_LOGGED_IN.replace("5121.77", "5042.16").replace("1236.94", "1366.55");
-    const result = await anyrouterCheckin(home, runner({ text: kind === "missing-spent" ? text.replace(/历史使用情况\s*\$[\d,]+(?:\.\d+)?/, "历史使用情况") : text }),
+    const result = await anyrouterCheckin(home, runner({ creditedBySite: false,
+      text: kind === "missing-spent" ? text.replace(/历史使用情况\s*\$[\d,]+(?:\.\d+)?/, "历史使用情况") : text }),
       "edge-6", 60_000, { sleep: noSleep, dbFile });
     assert.equal(result.spentDelta, null);
     assert.equal(result.creditDelta, -72.25);
@@ -302,13 +541,26 @@ for (const kind of ["stale", "newer-checkin", "missing-spent"] as const) {
   });
 }
 
+test("AnyRouter 陈旧余额即使净增也不能代替今日签到状态", async (t) => {
+  const { home, dbFile } = await temporary(t);
+  insertSnapshot({ time: new Date(Date.now() - 5 * 86_400_000).toISOString(),
+    alias: "edge-6@anyrouter", instanceId: edge.instance_id, identity: account.anyrouterIdentity,
+    balance: 5000, totalSpent: 1200, ok: true, errorCode: null }, dbFile);
+  const result = await anyrouterCheckin(home, runner({ creditedBySite: false }), "edge-6", 60_000, { sleep: noSleep, dbFile });
+  assert.equal(result.creditDelta, 121.77, "历史余额差保留作诊断");
+  assert.equal(result.ok, false);
+  assert.equal(result.checkinCredited, false);
+  assert.equal(result.code, "ANYROUTER_CHECKIN_UNCONFIRMED");
+});
+
 test("AnyRouter 首次建立基线后次日消费抵扣仍能确认到账", async (t) => {
   const { home, dbFile } = await temporary(t);
   const at = new Date(2026, 9, 4, 12);
   const firstText = CONSOLE_LOGGED_IN.replace("5121.77", "5114.41").replace("1236.94", "1269.30");
-  const first = await anyrouterCheckin(home, runner({ text: firstText }), "edge-6", 60_000,
+  const first = await anyrouterCheckin(home, runner({ text: firstText, creditedBySite: false }), "edge-6", 60_000,
     { dbFile, sleep: noSleep, wallNow: () => at });
   assert.equal(first.checkinCredited, false);
+  assert.equal(first.ok, false);
   assert.equal(first.balanceBefore, null);
   at.setDate(at.getDate() + 1);
   const secondText = CONSOLE_LOGGED_IN.replace("5121.77", "5042.16").replace("1236.94", "1366.55");
@@ -367,6 +619,22 @@ test("导航失败重试三次后报 SITE_TIMEOUT", async (t) => {
     anyrouterCheckin(home, runner({ navigateExitCode: 1 }), "edge-6", 60_000, { sleep: noSleep, dbFile }),
     "SITE_TIMEOUT",
   );
+});
+
+test("session 创建成功时总预算耗尽也必须回收窗口", async (t) => {
+  const { home, dbFile } = await temporary(t);
+  const calls: string[][] = [];
+  let clock = 0;
+  const mock = runner({ calls });
+  const run: Runner = async (args, options) => {
+    const reply = await mock(args, options);
+    if (args[0] === "session" && args[1] === "start") clock = 1000;
+    return reply;
+  };
+  await rejectsWithCode(anyrouterCheckin(home, run, "edge-6", 1000, { now: () => clock, sleep: noSleep, dbFile }), "ANYROUTER_TIMEOUT");
+  assert.ok(calls.some((args) => args[0] === "session" && args[1] === "stop"));
+  assert.ok(!calls.some((args) => args[0] === "navigate" || args[0] === "click"));
+  assert.equal(listCheckins({ alias: "edge-6@anyrouter" }, dbFile)[0].errorCode, "ANYROUTER_TIMEOUT");
 });
 
 test("session stop 失败时报告 CLEANUP_INCOMPLETE，但签到结果不变", async (t) => {

@@ -2,7 +2,7 @@
  * AnyRouter 批量签到：依次处理所有绑定了 AnyRouter 身份的账号。
  *
  * 刻意比 AgentRouter 的 checkin-batch 简单得多，因为两个站点的约束完全不同：
- * - **不消耗站点登录配额**（刷新页面即可，没有退出重登），因此不需要限流冷却与重试队列；
+ * - 不退出重登，只在个人资料页点击一次签到按钮；失败不自动重复点击；
  * - **账号很少**（当前只有 2 个），因此不需要 --window 分组与内存窗口控制。
  *
  * 保留的只有三件事：离线按需拉起 Edge、单个失败不中断后续账号、只关自己拉起的实例
@@ -34,8 +34,10 @@ export type AnyRouterAccountOutcome = {
   balanceDelta?: number | null;
   spentDelta?: number | null;
   creditDelta?: number | null;
+  checkinReward?: number | null;
+  siteCheckedIn?: boolean;
   credited: boolean;
-  /** 当天已到账而跳过（未执行刷新，也未拉起 Edge 之外的动作）。 */
+  /** 当天已到账或页面已签到而跳过，未重复点击。 */
   skipped?: string;
   /** 该账号的 Edge 是否由本轮拉起（用户自己开着的为 false）。 */
   launched: boolean;
@@ -60,14 +62,13 @@ export type AnyRouterBatchOptions = {
   timeoutMs?: number;
   dbFile?: string;
   onProgress?: (line: string) => void;
+  sleep?: (ms: number) => Promise<void>;
   launchDependencies?: LaunchDependencies;
-  /** 强制执行刷新，忽略"今天已到账"的短路判断。 */
+  /** 忽略账本的今日到账短路；页面已签到时仍不重复点击。 */
   force?: boolean;
   /**
    * 释放内存：只关**本轮由 zenx 拉起**的实例。
-   *
-   * AnyRouter 的刷新不消耗登录配额，失败也不会把账号留在登出态，所以这里
-   * 失败也照关——不像 AgentRouter 要留着窗口给人处理登出态。
+   * 签到不退出登录，失败也照关；不关闭用户本来开着的窗口。
    */
   closeAfter?: boolean;
   /** 单实例关闭预算（毫秒）。 */
@@ -128,7 +129,7 @@ export async function anyrouterCheckinAll(
    * 收尾释放（--close-after）：只关本轮由 zenx 拉起的实例。
    *
    * 用户自己开着的 Edge 共用同一个 Profile，关掉会连标签页和未保存内容一起带走。
-   * AnyRouter 的刷新失败也不会把账号留在登出态，所以失败同样照关，不留窗口。
+   * AnyRouter 签到不退出登录，所以失败同样照关本轮拉起的实例，不留窗口。
    */
   const settle = async (outcome: AnyRouterAccountOutcome): Promise<void> => {
     const alias = outcome.alias;
@@ -187,19 +188,18 @@ export async function anyrouterCheckinAll(
       }
       const result = await anyrouterCheckin(home, run, account.alias, options.timeoutMs ?? 60_000, {
         dbFile: options.dbFile,
+        sleep: options.sleep,
         force: options.force,
       });
       if (!result.ok) {
-        progress(`${account.alias}: 失败（${result.code ?? "UNKNOWN"}）`);
-      } else if (result.skipped !== undefined) {
-        progress(`${account.alias}: 今天已到账，跳过（${identity}）`);
-      } else if (result.checkinCredited) {
-        progress(`${account.alias}: 已签到并确认到账（${identity}） ${result.balanceBefore} → ${result.balanceAfter}；到账增量 ${result.creditDelta?.toFixed(2) ?? "—"}`);
-      } else {
         const reason = result.balanceBefore === null ? "缺少基线" : result.balanceAfter === null ? "未读到当前余额"
           : result.spentDelta == null ? `缺少可用的配对消耗，余额净变化 ${result.balanceDelta?.toFixed(2) ?? "—"}，不足以确认到账`
           : `余额与消耗合计增量 ${result.creditDelta?.toFixed(2) ?? "—"}，不足以确认到账`;
-        progress(`${account.alias}: 已刷新（${identity}）余额 ${result.balanceAfter ?? "—"}；无法确认到账（${reason}）`);
+        progress(`${account.alias}: 失败（${result.code ?? "UNKNOWN"}）；无法确认到账（${reason}）`);
+      } else if (result.skipped !== undefined) {
+        progress(`${account.alias}: ${result.skipped === "already_checked_in" ? "页面已签到" : "今天已到账"}，跳过（${identity}）`);
+      } else {
+        progress(`${account.alias}: 已签到并确认到账（${identity}） ${result.balanceBefore ?? "—"} → ${result.balanceAfter ?? "—"}；签到奖励 ${result.checkinReward?.toFixed(2) ?? "—"}；到账增量 ${result.creditDelta?.toFixed(2) ?? "—"}`);
       }
       const outcome: AnyRouterAccountOutcome = {
         alias: account.alias,
@@ -211,6 +211,8 @@ export async function anyrouterCheckinAll(
         balanceDelta: result.balanceDelta,
         spentDelta: result.spentDelta,
         creditDelta: result.creditDelta,
+        checkinReward: result.checkinReward,
+        siteCheckedIn: result.siteCheckedIn,
         code: result.code,
         credited: result.checkinCredited,
         skipped: result.skipped,

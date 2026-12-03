@@ -228,6 +228,10 @@ test("帮助不调用浏览器", async (t) => {
   const lines: string[] = [];
   assert.equal(await main(["--help"], { home, run: async () => { throw new Error("不应调用"); }, launchDependencies: { launch: async () => { assert.fail("不应启动"); } }, output: (line) => lines.push(line) }), 0);
   assert.match(lines[0], /不执行签到/);
+  assert.match(lines[0], /anyrouter\.top\/profile/);
+  assert.match(lines[0], /立即签到/);
+  assert.match(lines[0], /随机奖励/);
+  assert.doesNotMatch(lines[0], /anyrouter\.top\/console|站点在页面加载时自动发放/);
 });
 
 test("子进程参数不经过 shell，包含空格和符号也保持原值", async () => {

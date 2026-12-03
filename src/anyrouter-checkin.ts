@@ -1,18 +1,16 @@
 /**
- * AnyRouter 签到：刷新控制台页面即触发，无需退出重登。
- *
- * 与 AgentRouter 的关键差异：
- * - 签到在页面加载时自动完成，无签到按钮、无 toast 提示
- * - 无需退出重登、无公告弹窗
- * - 到账确认靠余额基线对比（与 recheck 同口径）
+ * AnyRouter 签到：在 /profile 核对公开用户名后点击一次签到按钮，不退出重登。
+ * 根据站点成功状态与余额/消耗差核验；刷新资料读数后就地保存每日快照。
  */
 
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { isEdge, listBrowsers, protocolSupported, readStore, withStoreLock, ZenxError } from "./core.ts";
 import type { Account, Runner } from "./core.ts";
-import { DEFAULT_DB_FILE, hasCreditedBetween, insertCheckin, insertSnapshot, lastBalancePointBefore, lastPairedSnapshotBefore, ledgerAliasOf } from "./db.ts";
+import { DEFAULT_DB_FILE, hasCreditedBetween, insertCheckin, lastBalancePointBefore, lastPairedSnapshotBefore, ledgerAliasOf } from "./db.ts";
 import { anyRouter } from "./sites/anyrouter.ts";
+import { saveAutomaticSnapshot } from "./snapshot.ts";
+import type { AutomaticSnapshotResult } from "./snapshot.ts";
 
 export type AnyRouterCheckinDependencies = {
   now?: () => number;
@@ -21,11 +19,7 @@ export type AnyRouterCheckinDependencies = {
   dbFile?: string;
   /** 日界与观测时间；独立于超时预算的单调时钟。 */
   wallNow?: () => Date;
-  /**
-   * 忽略"今天已到账"的短路判断，强制执行一次刷新。
-   * AnyRouter 的刷新不消耗登录配额（与 AgentRouter 的退出重登不同），
-   * 重复执行是安全的，因此允许人工强制重跑。
-   */
+  /** 忽略账本的今日到账短路；页面已签到时仍不重复点击。 */
   force?: boolean;
 };
 
@@ -34,6 +28,37 @@ const NAVIGATE_ATTEMPTS = 3;
 const NAVIGATE_RETRY_MS = 2_000;
 const MAX_BASELINE_AGE_MS = 48 * 60 * 60_000;
 const EVAL_TEXT_MAX_LENGTH = 20_000;
+const OBSERVE_MAX_LENGTH = 100_000;
+const CHECKIN_POLL_ATTEMPTS = 3;
+const CHECKIN_POLL_MS = 1_000;
+
+export function findAnyRouterCheckinButton(observation: string): { ref: string; label: string; disabled: boolean } | null {
+  const buttons: { ref: string; label: string; disabled: boolean }[] = [];
+  for (const match of observation.matchAll(/^\s*@(e\d+)\s+button\s+("(?:[^"\\]|\\.)*")([^\r\n]*)$/gm)) {
+    const label = JSON.parse(match[2]) as string;
+    if (!anyRouter.checkinLabels.includes(label)) continue;
+    buttons.push({ ref: `@${match[1]}`, label, disabled: match[3].includes("[disabled]") });
+  }
+  if (buttons.length > 1) throw new ZenxError("ANYROUTER_CHECKIN_BUTTON_AMBIGUOUS", "AnyRouter 出现多个签到按钮；未点击，请人工核对资料页。");
+  return buttons[0] ?? null;
+}
+
+export function anyRouterDomClickScript(label: string): string {
+  return `(() => {
+    if (location.origin !== "https://anyrouter.top" || location.pathname.replace(/\\/+$/, "") !== "/profile") return { clicked: false };
+    const label = ${JSON.stringify(label)};
+    const buttons = Array.from(document.querySelectorAll("button, [role=button]")).filter(node => {
+      const name = (node.getAttribute("aria-label") || node.innerText || node.textContent || "").trim();
+      const style = getComputedStyle(node);
+      return name === label && node.getClientRects().length > 0 && style.display !== "none" && style.visibility !== "hidden";
+    });
+    if (buttons.length !== 1) return { clicked: false };
+    const button = buttons[0];
+    if (button.disabled || button.getAttribute("aria-disabled") === "true" || typeof button.click !== "function") return { clicked: false };
+    button.click();
+    return { clicked: true };
+  })()`;
+}
 
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -133,20 +158,20 @@ export type AnyRouterCheckinResult = {
   /** 站点「历史消耗」累计值；读不到为 null。差分即真实消耗。 */
   totalSpent?: number | null;
   observedAt?: string;
+  snapshot?: AutomaticSnapshotResult;
   baselineTotalSpent?: number | null;
   balanceDelta?: number | null;
   spentDelta?: number | null;
   creditDelta?: number | null;
+  checkinReward?: number | null;
+  siteCheckedIn?: boolean;
   checkinCredited: boolean;
-  /** 当天已到账而跳过（不重复签到）。 */
-  skipped?: "already_credited_today";
+  /** 当天已到账或页面已签到时跳过，不重复点击。 */
+  skipped?: "already_credited_today" | "already_checked_in";
   code?: string;
 };
 
-/**
- * AnyRouter 签到：导航到控制台页面（这一步本身就是签到动作），
- * 核对登录身份，读余额确认到账。
- */
+/** 核对资料页身份、点击签到并采集本轮配对余额/消耗。 */
 export async function anyrouterCheckin(
   home: string,
   run: Runner,
@@ -182,8 +207,7 @@ export async function anyrouterCheckin(
       };
     }
 
-    // ② 今天已到账 → 跳过。AnyRouter 每日只发一次，重复刷新不会二次发放。
-    // --force 可强制重跑：这里不像 AgentRouter 那样会白扣登录配额，刷新是幂等的。
+    // 账本已确认到账时不开窗；--force 仅绕过这里，仍尊重页面已签到状态。
     const { start, end } = todayUtcRange((dependencies.wallNow ?? (() => new Date()))());
     let creditedToday = false;
     if (dependencies.force !== true) {
@@ -203,7 +227,6 @@ export async function anyrouterCheckin(
       ["session", "start", "--browser-id", account.instanceId, "--width", "1280", "--height", "800", "--json"],
       { timeoutMs: Math.min(60_000, remaining()), env: { BSK_BROWSER_WAIT_MS: "0" } },
     );
-    remaining();
     if (startReply.exitCode !== 0) {
       const error = new ZenxError("SESSION_START_FAILED", `session start 退出码 ${startReply.exitCode}；停止，不重试。`);
       await recordCheckin(account, null, error, dependencies.dbFile);
@@ -220,6 +243,7 @@ export async function anyrouterCheckin(
     const report = dependencies.report ?? ((error: ZenxError) => console.error(`${error.code}: ${error.message}`));
     let result: AnyRouterCheckinResult;
     try {
+      remaining();
       result = await runAnyRouterSteps(run, sessionId, account, remaining, sleep, dependencies.dbFile, dependencies.wallNow);
       await recordCheckin(account, result, null, dependencies.dbFile);
     } catch (error) {
@@ -251,45 +275,105 @@ async function runAnyRouterSteps(
 ): Promise<AnyRouterCheckinResult> {
   const identity = account.anyrouterIdentity ?? "";
 
-  // 导航到控制台：这一步就是签到动作（站点在页面加载时自动发放当日额度）。
-  for (let attempt = 1; ; attempt++) {
-    const reply = await run(["navigate", anyRouter.consoleUrl, "--session", sessionId], {
+  const command = async (args: string[]) => {
+    const reply = await run([...args, "--session", sessionId], {
       timeoutMs: Math.min(60_000, remaining()), env: { BSK_BROWSER_WAIT_MS: "0" },
     });
     remaining();
-    if (reply.exitCode === 0) break;
-    if (attempt >= NAVIGATE_ATTEMPTS) {
-      throw new ZenxError("SITE_TIMEOUT", `导航到 AnyRouter 控制台失败（${NAVIGATE_ATTEMPTS} 次尝试）；停止，不重试。`);
+    return reply;
+  };
+  const readString = async (expression: string) => {
+    const reply = await command(["evaluate", expression, "--json"]);
+    if (reply.exitCode !== 0) throw new ZenxError("EVAL_FAILED", "无法读取 AnyRouter 页面；停止，不重试。");
+    return parseEvaluate(reply.stdout);
+  };
+  const evaluateObject = async (expression: string) => {
+    const reply = await command(["evaluate", expression, "--json"]);
+    let result: unknown;
+    try { result = JSON.parse(reply.stdout); }
+    catch { throw new ZenxError("EVAL_FAILED", "页面求值返回无效 JSON；停止，不重试。"); }
+    if (reply.exitCode !== 0 || !object(result) || result.ok !== true || !object(result.value)) {
+      throw new ZenxError("EVAL_FAILED", "页面求值失败；停止，不重试。");
     }
-    await sleep(NAVIGATE_RETRY_MS);
-  }
+    return result.value;
+  };
+  const checkLogin = (text: string) => {
+    if (anyRouter.classify.loggedOut(text)) {
+      throw new ZenxError("LOGGED_OUT", "AnyRouter 当前停在登录页；请在该 Profile 重新登录后重试。", { alias: account.alias });
+    }
+    const manual = anyRouter.classify.manualIntervention(text);
+    if (manual) throw new ZenxError("MANUAL_INTERVENTION_REQUIRED", `AnyRouter 需要人工处理授权或验证（${manual}）；停止。`, { alias: account.alias });
+  };
+  const observe = async () => {
+    const reply = await command(["observe"]);
+    const text = reply.stdout.trim();
+    if (reply.exitCode !== 0 || text.length > OBSERVE_MAX_LENGTH ||
+        (!text.startsWith("@vom") && text !== "(empty observation — page may still be loading)")) {
+      throw new ZenxError("SESSION_OBSERVE_FAILED", "无法观察 AnyRouter 签到按钮；停止，不点击。");
+    }
+    checkLogin(text);
+    return text;
+  };
+  const readProfile = async () => {
+    const text = await readString(`document.body.innerText.slice(0, ${anyRouter.textLimit})`);
+    checkLogin(text);
+    const pageIdentity = await readString(anyRouter.readCheckinIdentityScript());
+    if (pageIdentity !== identity) {
+      throw new ZenxError("IDENTITY_MISMATCH", "个人资料页公开用户名与绑定的 AnyRouter 身份不符或缺失；立即停止，请核对该 Profile 当前登录的站点账号。", { alias: account.alias });
+    }
+    return text;
+  };
+  const navigateProfile = async () => {
+    for (let attempt = 1; ; attempt++) {
+      const reply = await command(["navigate", anyRouter.checkinUrl]);
+      if (reply.exitCode === 0) break;
+      if (attempt >= NAVIGATE_ATTEMPTS) {
+        throw new ZenxError("SITE_TIMEOUT", `导航到 AnyRouter 个人资料页失败（${NAVIGATE_ATTEMPTS} 次尝试）；停止，不重试。`);
+      }
+      await sleep(NAVIGATE_RETRY_MS);
+    }
+    await sleep(PAGE_SETTLE_MS);
+    remaining();
+  };
 
-  // 等待页面渲染（SPA，余额不是首屏就有）。
-  await sleep(PAGE_SETTLE_MS);
-  remaining();
-
-  const evaluate = await run(["evaluate", "document.body.innerText.slice(0, 6000)", "--session", sessionId, "--json"], {
-    timeoutMs: Math.min(60_000, remaining()), env: { BSK_BROWSER_WAIT_MS: "0" },
-  });
-  remaining();
-  const text = parseEvaluate(evaluate.stdout);
-  if (anyRouter.classify.loggedOut(text)) {
-    throw new ZenxError("LOGGED_OUT", "AnyRouter 当前停在登录页；未执行签到或记录余额。请在该 Profile 重新登录后重试。", { alias: account.alias });
+  await navigateProfile();
+  let observation = "";
+  let button: ReturnType<typeof findAnyRouterCheckinButton> = null;
+  for (let attempt = 0; attempt < CHECKIN_POLL_ATTEMPTS; attempt++) {
+    observation = await observe();
+    button = findAnyRouterCheckinButton(observation);
+    if (anyRouter.classify.alreadyCheckedIn(observation) || (button && !button.disabled)) break;
+    if (attempt + 1 < CHECKIN_POLL_ATTEMPTS) await sleep(CHECKIN_POLL_MS);
   }
-  const manual = anyRouter.classify.manualIntervention(text);
-  if (manual) {
-    throw new ZenxError("MANUAL_INTERVENTION_REQUIRED", `AnyRouter 需要人工处理授权或验证（${manual}）；停止。`, { alias: account.alias });
-  }
-
-  // 新版用户名折叠在菜单里，正文不再包含它；从页面账号资料精确核对，不读访问令牌。
-  const identityReply = await run(["evaluate", anyRouter.readIdentityScript(), "--session", sessionId, "--json"], {
-    timeoutMs: Math.min(60_000, remaining()), env: { BSK_BROWSER_WAIT_MS: "0" },
-  });
-  remaining();
-  const pageIdentity = parseEvaluate(identityReply.stdout);
-  if (pageIdentity !== identity) {
-    const detail = pageIdentity ? `页面身份 ${pageIdentity}` : "页面账号资料中没有可核对的用户名";
-    throw new ZenxError("IDENTITY_MISMATCH", `${detail}，与预期的 AnyRouter 身份 ${identity} 不符；立即停止。请核对绑定身份或该 Profile 当前登录的站点账号。`, { alias: account.alias });
+  let text = await readProfile();
+  const alreadyCheckedIn = anyRouter.classify.alreadyCheckedIn(observation) || anyRouter.classify.alreadyCheckedIn(text);
+  let siteCheckedIn = alreadyCheckedIn;
+  let checkinReward: number | null = null;
+  if (!alreadyCheckedIn) {
+    if (!button || button.disabled) {
+      throw new ZenxError(button ? "ANYROUTER_CHECKIN_BUTTON_DISABLED" : "ANYROUTER_CHECKIN_BUTTON_NOT_FOUND", "未找到唯一可用的签到按钮；未点击，请核对 AnyRouter 个人资料页。", { alias: account.alias });
+    }
+    const window = await evaluateObject("(() => ({ visible: document.visibilityState === 'visible' }))()");
+    if (typeof window.visible !== "boolean") throw new ZenxError("WINDOW_NOT_INTERACTIVE", "无法检查隔离窗口状态；未点击。");
+    if (window.visible) {
+      const reply = await command(["click", "--ref", button.ref]);
+      if (reply.exitCode !== 0) throw new ZenxError("ANYROUTER_CHECKIN_CLICK_FAILED", "签到点击未确认；停止，不自动重试，请只读核对站点状态。", { alias: account.alias });
+    } else {
+      const reply = await evaluateObject(anyRouterDomClickScript(button.label));
+      if (reply.clicked !== true) throw new ZenxError("ANYROUTER_CHECKIN_CLICK_FAILED", "隐藏窗口中未能点击唯一可用的签到按钮；停止，不重试。", { alias: account.alias });
+    }
+    for (let attempt = 0; attempt < CHECKIN_POLL_ATTEMPTS; attempt++) {
+      await sleep(CHECKIN_POLL_MS);
+      observation = await observe();
+      siteCheckedIn = anyRouter.classify.alreadyCheckedIn(observation) || anyRouter.classify.checkinSucceeded(observation);
+      checkinReward = anyRouter.parse.checkinReward(observation);
+      if (siteCheckedIn) break;
+    }
+    // 卡片和余额更新可能不同步，toast 也可能已消失；只读重载一次，绝不再次点击。
+    await navigateProfile();
+    text = await readProfile();
+    siteCheckedIn ||= anyRouter.classify.alreadyCheckedIn(text) || anyRouter.classify.checkinSucceeded(text);
+    checkinReward ??= anyRouter.parse.checkinReward(text);
   }
 
   const balanceAfter = extractBalance(text);
@@ -299,15 +383,16 @@ async function runAnyRouterSteps(
   const observedAt = observed.toISOString();
   const { start } = todayUtcRange(observed);
   let baseline: number | null = null;
+  let baselineFresh = false;
   let baselineTotalSpent: number | null = null;
   try {
     const alias = ledgerAlias(account.alias);
     const latest = lastBalancePointBefore(alias, start, dbFile);
     baseline = latest?.balance ?? null;
+    baselineFresh = latest !== null && observed.getTime() - Date.parse(latest.time) <= MAX_BASELINE_AGE_MS;
     const paired = lastPairedSnapshotBefore(alias, start, dbFile);
-    // 不混配不同时点的消耗与余额，也不把陈旧观测窗口中的多日发放当成今天到账。
-    if (paired && latest && paired.time === latest.time && paired.balance === latest.balance &&
-        observed.getTime() - Date.parse(paired.time) <= MAX_BASELINE_AGE_MS) {
+    // 旧余额差仅作诊断，不能把多日积累的发放算作今日到账。
+    if (paired && latest && baselineFresh && paired.time === latest.time && paired.balance === latest.balance) {
       baselineTotalSpent = paired.totalSpent;
     }
   } catch {
@@ -318,24 +403,16 @@ async function runAnyRouterSteps(
   const spentDelta = baselineTotalSpent !== null && totalSpent !== null && totalSpent >= baselineTotalSpent
     ? Math.round((totalSpent - baselineTotalSpent) * 100) / 100 : null;
   const creditDelta = balanceDelta === null ? null : Math.round((balanceDelta + (spentDelta ?? 0)) * 100) / 100;
-  /**
-   * 裸余额差为正即可确认到账，不必凑到每日额度。
-   *
-   * 基线是**今天开始前**的余额，区间内余额只有发放（+）与消耗（−）两个来源，
-   * 消耗只减不增，因此净增 > 0 只可能来自今天的发放。要求净增 ≥ dailyCredit
-   * 等于要求当天零消耗——实测 edge-9（2026-10-07，AgentRouter 同口径问题）：
-   * 发放 25、当天消耗 14.68、净增只剩 10.32，够不到 25 就被判没到账。
-   * 保留 creditDelta ≥ dailyCredit 这条：有配对消耗时它给出的是更精确的发放额，
-   * 两者取"或"，前者是保守下限，后者是精确值。
-   */
-  const netGain = balanceDelta !== null && balanceDelta > 0;
-  const checkinCredited = creditDelta !== null && (creditDelta >= anyRouter.dailyCredit || netGain);
+  // 随机奖励不设固定额度门槛；消费抵扣后净增为正，或站点明确成功/已签到即可确认。
+  const checkinCredited = siteCheckedIn || (baselineFresh && creditDelta !== null && creditDelta > 0);
 
-  // 先读取历史基线再写本轮观测；两张表共用观测时间，次日仍能严格配对。
-  await recordObservation(account, balanceAfter, totalSpent, observedAt, dbFile);
+  const snapshot = saveAutomaticSnapshot({
+    time: observedAt, alias: ledgerAlias(account.alias), instanceId: account.instanceId,
+    identity, balance: balanceAfter, totalSpent, ok: true, errorCode: null,
+  }, dbFile ?? DEFAULT_DB_FILE);
 
   return {
-    ok: true,
+    ok: checkinCredited,
     alias: account.alias,
     instanceId: account.instanceId,
     identity,
@@ -344,33 +421,14 @@ async function runAnyRouterSteps(
     checkinCredited,
     totalSpent,
     observedAt,
+    snapshot,
     baselineTotalSpent,
     balanceDelta,
     spentDelta,
     creditDelta,
+    checkinReward,
+    siteCheckedIn,
+    skipped: alreadyCheckedIn ? "already_checked_in" : undefined,
+    code: checkinCredited ? undefined : "ANYROUTER_CHECKIN_UNCONFIRMED",
   };
-}
-
-/** 写入余额/消耗观测点。账本写入失败绝不能改变签到结果，因此对外静默。 */
-async function recordObservation(
-  account: Account,
-  balance: number | null,
-  totalSpent: number | null,
-  observedAt: string,
-  dbFile?: string,
-): Promise<void> {
-  try {
-    insertSnapshot({
-      time: observedAt,
-      alias: ledgerAlias(account.alias),
-      instanceId: account.instanceId,
-      identity: account.anyrouterIdentity ?? account.expectedIdentity,
-      balance,
-      totalSpent,
-      ok: true,
-      errorCode: null,
-    }, dbFile ?? DEFAULT_DB_FILE);
-  } catch {
-    // 忽略：观测点只是账本，写不进去不影响本次签到。
-  }
 }

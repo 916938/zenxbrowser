@@ -135,19 +135,20 @@ bind-anyrouter 给已绑定账号补记 AnyRouter（anyrouter.top）的站点身
   同一个 Edge Profile 在 AgentRouter 与 AnyRouter 上通常是两个不同的站点账号
   （实测 edge-6：AgentRouter github_206707、AnyRouter linuxdo_85789），因此必须单独记录；
   必须先有 accounts bind 的 AgentRouter 绑定。同样需要 --confirm。
-anyrouter-checkin 签到 AnyRouter：导航到 anyrouter.top/console（这一步就是签到动作，
-  站点在页面加载时自动发放当日额度），核对登录身份，读余额确认到账；
-  与 AgentRouter 的"退出重登"完全不同——不退出、不重登、不消耗站点登录配额，
-  可以反复跑（当天已到账会直接跳过）。账本里记在 "<别名>@anyrouter" 下，
-  与 AgentRouter 的余额体系分开统计。需要账号已用 bind-anyrouter 绑定身份。
+anyrouter-checkin 签到 AnyRouter：进入 anyrouter.top/profile，核对公开用户名后点击一次
+  "立即签到"，以成功提示/已签到状态或 Δ余额 + Δ消耗 > 0 确认随机奖励；
+  成功后只读重载资料页，保存新的配对余额/消耗快照，不退出、不重登。
+  账本已有今日到账记录时不开窗；页面已签到时不点击。--force 只绕过账本跳过，
+  不绕过站点每日一次限制。账本记在 "<别名>@anyrouter" 下，身份需 bind-anyrouter 单独绑定。
+  缺少/禁用/多个签到按钮或点击后没有成功证据时明确失败，不以刷新或点击回包冒充成功。
 anyrouter-checkin-all 依次给**所有绑定了 AnyRouter 身份**的账号签到：账号取自
   accounts.json（绑了身份的才算），不用维护平行名单；离线按需拉起 Edge，今天已到账的
   账号连 Edge 都不拉起；单个失败不中断后续账号，最后汇总成功/跳过/失败。
-  不做限流冷却与分组——刷新不消耗登录配额，且账号很少。--force 强制刷新已到账的账号。
+  串行处理，不退出重登，不自动重复点击。--force 与单账号命令语义一致。
 login 只补"登录"这一步（不退出、不签到）：用于 checkin 在重登阶段失败后账号停在登出态、
   因而连 checkin 都无法再启动的自救；已登录则原样返回，不动账号状态。
 checkin-all **先跑 AnyRouter 阶段**（anyrouter.top，默认开，--anyrouter no 关闭），再跑
-  AgentRouter 那二十个号；顺序是刻意的：AnyRouter 只有两个账号、刷新不消耗登录配额，
+  AgentRouter 那二十个号；顺序是刻意的：AnyRouter 账号少、按钮签到不需要退出重登，
   先把它签完，后面万一撞上限流要等 15 分钟，这边的钱已经落袋了。AnyRouter 阶段同样
   受 --close-after 约束（只关它自己拉起的实例），汇总写在报告的 anyrouter 字段里，
   它失败会让整轮 ok=false。--force 对两个阶段同时生效。

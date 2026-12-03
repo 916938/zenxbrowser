@@ -1,10 +1,6 @@
 /**
- * AnyRouter 站点适配器 —— 签到只需刷新控制台页面，无需退出重登。
- *
- * 与 AgentRouter 的关键差异：
- * - 新版入口是 /dashboard/overview；账号资料由页面 localStorage 提供
- * - 公告是常驻区块（非弹窗），无需关闭
- * - 新版余额/消耗为“剩余额度”与“历史使用情况”
+ * AnyRouter 站点适配器：/profile 点击签到，/dashboard/overview 保留给只读采集。
+ * 个人资料页公开显示用户名、当前余额、总用量和每日签到状态；奖励为随机额度。
  */
 
 import type { ReadableSite } from "./readable.ts";
@@ -15,11 +11,18 @@ export type PageText = string;
 export type AnyRouterAdapter = ReadableSite & {
   domain: string;
   origin: string;
+  checkinUrl: string;
+  checkinLabels: readonly string[];
+  readCheckinIdentityScript: () => string;
+  parse: ReadableSite["parse"] & {
+    checkinReward: (text: PageText) => number | null;
+  };
   classify: ReadableSite["classify"] & {
     /** 页面是否处于已登录状态（有控制台导航或问候语）。 */
     loggedIn: (text: PageText) => boolean;
     /** 提取问候语中的站点身份（"晚上好，linuxdo_85789"）。 */
     identity: (text: PageText) => string | null;
+    checkinSucceeded: (text: PageText) => boolean;
   };
 };
 
@@ -51,10 +54,16 @@ export const anyRouter: AnyRouterAdapter = {
   domain: "anyrouter.top",
   origin: "https://anyrouter.top",
   consoleUrl: "https://anyrouter.top/dashboard/overview",
+  checkinUrl: "https://anyrouter.top/profile",
+  checkinLabels: ["立即签到", "签到", "Check in", "Check in now"],
   dailyCredit: 25,
-  // 新版概览公告较多，正文读取上限不能截掉前面的余额与消耗。
   textLimit: 6000,
   readIdentityScript: readUserIdentityScript,
+  readCheckinIdentityScript: () => `(() => {
+    if (location.origin !== "https://anyrouter.top" || location.pathname.replace(/\\/+$/, "") !== "/profile") return "";
+    const heading = document.querySelector("main h1, main h2, main h3, main h4, main h5, main h6, main [role=heading]");
+    return heading?.textContent?.trim() || "";
+  })()`,
   parse: {
     balance: (text) =>
       money(/剩余额度\s*(?:正常\s*)?\$([\d,]+(?:\.\d+)?)/.exec(text)) ??
@@ -62,8 +71,11 @@ export const anyRouter: AnyRouterAdapter = {
       money(/\b(?:Remaining quota|Current balance)\s*(?:Normal\s*)?\$([\d,]+(?:\.\d+)?)/i.exec(text)),
     totalSpent: (text) =>
       money(/历史使用情况\s*\$([\d,]+(?:\.\d+)?)/.exec(text)) ??
-      money(/历史消耗\s*\$([\d,]+(?:\.\d+)?)/.exec(text)) ??
-      money(/\b(?:Historical usage|Consumption)\s*\$([\d,]+(?:\.\d+)?)/i.exec(text)),
+      money(/(?:历史消耗|总用量)\s*\$([\d,]+(?:\.\d+)?)/.exec(text)) ??
+      money(/\b(?:Historical usage|Consumption|Total usage)\s*\$([\d,]+(?:\.\d+)?)/i.exec(text)),
+    checkinReward: (text) =>
+      money(/签到成功[！!，,\s]*(?:获得|奖励)\s*\$\s*([\d,]+(?:\.\d+)?)/.exec(text)) ??
+      money(/Check[- ]?in successful[!,:\s]*(?:earned|received)\s*\$\s*([\d,]+(?:\.\d+)?)/i.exec(text)),
   },
   classify: {
     loggedIn: (text) =>
@@ -83,13 +95,10 @@ export const anyRouter: AnyRouterAdapter = {
       }
       return null;
     },
-    /**
-     * 站点**不显示**"今日已签到"——签到在页面加载时静默完成，页面上没有任何状态提示
-     * （实测：刷新前后正文无差异，无 toast、无徽标）。因此这里恒为 false，
-     * "今天是否已到账"只能由账本 + 余额基线判断（见 anyrouter-checkin.ts）。
-     * 返回 false 而不是抛错：只读路径（snapshot/recheck）会调它，恒 false 是正确答案。
-     */
-    alreadyCheckedIn: () => false,
+    alreadyCheckedIn: (text) =>
+      /(?:今日|今天)已签到|^\s*已签到\s*$|\bbutton\s+"已签到"|\b(?:Already checked in(?: today)?|Checked in today)\b/im.test(text),
+    checkinSucceeded: (text) =>
+      /签到成功[！!，,\s]|\bCheck[- ]?in successful\b/i.test(text),
   },
   // 正文路径保留旧版兼容；新版由 readIdentityScript 精确核对 localStorage 用户名。
   identityMatches: (text, expectedIdentity) => {

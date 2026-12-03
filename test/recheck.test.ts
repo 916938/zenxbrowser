@@ -295,8 +295,10 @@ test("配对快照过旧（超过 48h）时放弃 Δ消耗，不把多日发放�
   const result = await recheckAccount(home, runner({ text: "控制台 当前余额 $1000.00 历史消耗 $10.00 G github_16350 chevron_down" }), account.alias, 45_000, { dbFile, ...fast });
   assert.equal(result.spentDelta, null, "基准过旧不算 Δ消耗");
   assert.equal(result.creditDelta, 100);
-  // 100 ≥ 25 确实会判到账（五天的发放本就累积在那里），但绝不能是 Δ消耗 凑出来的更大值。
   assert.equal(result.baselineTotalSpent, null);
+  assert.equal(result.verdict, "not_credited", "多日积累的正余额差不能证明今日已签到");
+  assert.equal(result.recorded, undefined);
+  assert.ok(!listCheckins({ alias: account.alias }, dbFile).some((row) => row.credited));
 });
 
 test("当前未登录时判为需人工登录，不给出额度结论", async (t) => {

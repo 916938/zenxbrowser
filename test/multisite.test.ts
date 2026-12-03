@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { listSnapshots } from "../src/db.ts";
+import { insertSnapshot, listCheckins, listSnapshots } from "../src/db.ts";
 import { snapshotAccount, snapshotAll } from "../src/snapshot.ts";
 import { recheckAccount } from "../src/recheck.ts";
 import { readConsoleState } from "../src/console.ts";
@@ -86,6 +86,7 @@ test("readConsoleState 传入 anyRouter 就读 AnyRouter，且身份按该站点
   assert.ok(calls.some((c) => c[0] === "navigate" && c[1] === anyRouter.consoleUrl));
   // 截断长度按站点取：AnyRouter 需要 6000，4000 会把余额截掉
   assert.ok(calls.some((c) => c[0] === "evaluate" && c[1].includes("6000")));
+  assert.ok(!calls.some((c) => c[0] === "click" || c[1] === anyRouter.checkinUrl));
 });
 
 test("AnyRouter 的 AgentRouter 身份不会误判通过", async () => {
@@ -94,9 +95,12 @@ test("AnyRouter 的 AgentRouter 身份不会误判通过", async () => {
   assert.equal(state.identityMatch, false);
 });
 
-test("AnyRouter 的 alreadyCheckedIn 恒为 false（站点无此提示）", () => {
+test("AnyRouter 识别资料页已签到，不把每日一次说明当成功", () => {
   assert.equal(anyRouter.classify.alreadyCheckedIn(ANY_PAGE), false);
-  assert.equal(anyRouter.classify.alreadyCheckedIn("今日已签到"), false, "站点压根不显示这个，不能据此判定");
+  assert.equal(anyRouter.classify.alreadyCheckedIn("今日已签到"), true);
+  assert.equal(anyRouter.classify.alreadyCheckedIn("每日签到\n已签到\n每日仅可签到一次，请勿重复签到"), true);
+  assert.equal(anyRouter.classify.alreadyCheckedIn('@e29 button "已签到" [disabled]'), true);
+  assert.equal(anyRouter.classify.alreadyCheckedIn("每日签到可获得随机额度奖励；每天仅一次"), false);
 });
 
 test("AnyRouter 登出态判定：问候语消失且出现登录入口", () => {
@@ -203,9 +207,31 @@ test("recheck 未知站点 id 报 UNKNOWN_SITE", async (t) => {
   );
 });
 
-test("recheck 的到账阈值取站点自己的 dailyCredit", () => {
-  // 两站当前都是 25，但判定必须走适配器字段而不是写死的常量，
-  // 否则将来接一个额度不同的站点会静默算错。
-  assert.equal(agentRouter.dailyCredit, 25);
-  assert.equal(anyRouter.dailyCredit, 25);
+test("recheck 确认小额随机奖励，即使余额被消耗盖住且没有已签到提示", async (t) => {
+  const { home, dbFile } = await temporary(t, [bothSites]);
+  const now = new Date();
+  insertSnapshot({ time: new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 12).toISOString(),
+    alias: "edge-6@anyrouter", instanceId: edge.instance_id, identity: bothSites.anyrouterIdentity,
+    balance: 100, totalSpent: 20, ok: true, errorCode: null }, dbFile);
+  const calls: string[][] = [];
+  const pages = { [anyRouter.consoleUrl]: "Any Router 控制台 当前余额 $80.00 历史消耗 $47.25" };
+  const result = await recheckAccount(home, runner({ calls, pages }), "edge-6", 45_000, { dbFile, siteId: "anyrouter", ...fast });
+  assert.equal(result.balanceDelta, -20);
+  assert.equal(result.spentDelta, 27.25);
+  assert.equal(result.creditDelta, 7.25);
+  assert.equal(result.verdict, "credited");
+  assert.equal(result.siteCheckedIn, false);
+  assert.ok(listCheckins({ alias: "edge-6@anyrouter" }, dbFile).some((row) => row.credited));
+  assert.ok(!calls.some((args) => args[0] === "click" || args[1] === anyRouter.checkinUrl), "复查仍只读概览，不触发签到");
+});
+
+test("AnyRouter 复查不把陈旧余额的多日增长补记为今日到账", async (t) => {
+  const { home, dbFile } = await temporary(t, [bothSites]);
+  insertSnapshot({ time: new Date(Date.now() - 5 * 86_400_000).toISOString(),
+    alias: "edge-6@anyrouter", instanceId: edge.instance_id, identity: bothSites.anyrouterIdentity,
+    balance: 5000, totalSpent: 1200, ok: true, errorCode: null }, dbFile);
+  const result = await recheckAccount(home, runner(), "edge-6", 45_000, { dbFile, siteId: "anyrouter", ...fast });
+  assert.equal(result.creditDelta, 121.77);
+  assert.equal(result.verdict, "not_credited");
+  assert.equal(listCheckins({ alias: "edge-6@anyrouter" }, dbFile).length, 0);
 });

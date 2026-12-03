@@ -73,7 +73,7 @@ node src/cli.ts --help    # 查看全部用法；也可 npm start -- --help
 | `zenx accounts login <别名>` | 只补“登录”这一步：把重登失败后停在登出态的账号拉回登录态（不退出、不签到） |
 | `zenx accounts checkin-all` | 批量签到：**先跑 AnyRouter 阶段**（默认开，`--anyrouter no` 关闭）再跑 AgentRouter 那二十个号；自动处理站点登录限流（每次完整冷却 `--wait`，默认 15–18 分钟随机，仍限流则重新等待，再按各账号预算重试 `--retries` 次），失败账号顺冷却或收尾再补签一次，`--window`（默认 8）限制同时在线账号数，`--close-after` 逐个释放实例内存（两个阶段都生效）；全程开启防休眠（`--inhibit-sleep no` 关闭，`--inhibit-timeout` 设上限） |
 | `zenx accounts bind-anyrouter <别名> --identity <站点用户名> --confirm` | 给已绑定账号补记 AnyRouter（anyrouter.top）的站点身份 |
-| `zenx accounts anyrouter-checkin <别名>` | AnyRouter 签到：刷新页面即打卡（详见下文） |
+| `zenx accounts anyrouter-checkin <别名>` | AnyRouter 签到：进入 `/profile`，核对身份后点击“立即签到”（详见下文） |
 | `zenx accounts anyrouter-checkin-all` | AnyRouter 批量签到：依次处理所有绑定了 AnyRouter 身份的账号（离线按需拉起、已到账的连 Edge 都不拉起、单个失败不中断） |
 | `zenx accounts recheck <别名>` | 只读复查该账号今日签到额度是否已到账（不退出、不重登）；**离线自动拉起已配置的 Edge、读完只关自己拉起的实例**；`--site` 指定站点 |
 | `zenx accounts snapshot <别名>` / `--all` | 采集余额与站点累计消耗，写入账本（周/月对比的观测点）；**离线自动拉起已配置的 Edge、采完只关自己拉起的实例**；按站点各采一次，`--site` 只采一个 |
@@ -153,9 +153,9 @@ node src/cli.ts accounts checkin edge-1
 
 ---
 
-## 在 anyrouter.top 每日打卡（刷新页面即可）
+## 在 anyrouter.top 每日打卡（资料页按钮签到）
 
-AnyRouter 的签到比 AgentRouter 简单得多：**站点在控制台页面加载时自动发放当日额度**，没有签到按钮、没有 toast 提示，也不需要退出重登。
+AnyRouter 新版签到需要进入 <https://anyrouter.top/profile>，点击右侧每日签到卡片中的 **“立即签到”**。刷新或重新登录不再等于签到。页面说明奖励为随机额度、每日仅一次；成功会显示“签到成功！获得 $…”并将按钮变为禁用的“已签到”。无需退出重登。
 
 ```powershell
 # 1.（首次）给账号补记 AnyRouter 的站点身份
@@ -185,18 +185,19 @@ node src/cli.ts accounts anyrouter-checkin edge-6
 ### 执行流程
 
 1. 前置检查：浏览器在线、为 Edge、协议受支持，否则直接返回（报 `OFFLINE` / `WRONG_BROWSER` / `UNSUPPORTED_PROTOCOL`），不启动任何窗口
-2. 当天账本已有到账记录 → 直接跳过（`skipped: "already_credited_today"`），不重复刷新
-3. 创建隔离 session，导航到 <https://anyrouter.top/dashboard/overview>（**这一步就是签到动作**）
-4. 等待页面渲染后读正文与页面账号资料，**核对登录身份**与绑定的 AnyRouter 身份一致；新版折叠菜单不显示用户名，故读取 `localStorage.user.username` 精确比对，不读取访问令牌。不一致或取不到用户名立即停止，报 `IDENTITY_MISMATCH`；登录页明确报 `LOGGED_OUT`
-5. 读当前余额，与"今天开始前"的基线对比，增长 ≥ $25 即确认到账
-6. 结果写入账本，隔离窗口必定回收
+2. 当天账本已有到账记录 → 直接跳过（`skipped: "already_credited_today"`），不开隔离窗口
+3. 创建隔离 session，进入 <https://anyrouter.top/profile>，观察每日签到卡片
+4. 从资料页公开显示的用户名**精确核对身份**，不读取账号存储；不符或缺失报 `IDENTITY_MISMATCH`，登录页报 `LOGGED_OUT`，均不点击
+5. 页面已签到时跳过点击（`skipped: "already_checked_in"`）；否则只点击唯一可用的“立即签到”按钮，等待成功提示或已签到状态。隐藏窗口使用单次 DOM 点击，失败或效果不明不自动重试
+6. 单次点击后只读重载资料页，避免卡片已更新但余额仍旧或成功通知已消失，读取同一次页面里的当前余额与累计消耗。站点明确成功/已签到，或相对今日开始前基线的 **Δ余额 + Δ消耗 > 0**，均可确认；不要求奖励达到 $25，缺消耗时保守退化为余额差。余额基线超过 48 小时只用于诊断，不能证明今日到账
+7. 签到与每日快照共用新读数和时间戳，在关窗之前写入；不完整快照标记为无效。无成功证据返回 `ANYROUTER_CHECKIN_UNCONFIRMED`，缺失/禁用/多个按钮明确报错，隔离窗口必定回收
 
 ### 与 AgentRouter 签到的区别
 
 | | AgentRouter（`checkin`） | AnyRouter（`anyrouter-checkin`） |
 |---|---|---|
-| 签到动作 | 退出 → GitHub 重新登录 | 刷新/加载控制台页面 |
-| 登录配额 | 消耗（约 10 次连续登录触发限流） | **不消耗**，可反复跑 |
+| 签到动作 | 退出 → GitHub 重新登录 | `/profile` 点击“立即签到” |
+| 登录配额 | 消耗（约 10 次连续登录触发限流） | 不退出重登；每日只点击一次 |
 | 公告弹窗 | 需要关闭（会遮住正文） | 常驻区块，无需处理 |
 | 总预算 | 默认 3m（最长 5m） | 默认 60s |
 
@@ -204,8 +205,8 @@ node src/cli.ts accounts anyrouter-checkin edge-6
 
 - **同一个 Edge Profile 在两个站点上通常是两个不同的账号**（实测 edge-6：AgentRouter `github_206707`、AnyRouter `linuxdo_85789`），余额体系也完全独立（$1276 vs $5121）。因此 AnyRouter 的身份必须单独绑定，不能复用 `expectedIdentity`。
 - **账本分开统计**：AnyRouter 的签到记在 `<别名>@anyrouter` 下（如 `edge-6@anyrouter`），与 AgentRouter 的记录互不干扰，报表里也是两个独立账号。
-- **首次签到没有基线**，`checkinCredited` 会是 `false` —— 那是"无法证明"，不等于"没签上"。第一次跑建立基线，之后每天跑就能对比确认到账了。
-- **当天已到账会跳过**（`skipped: "already_credited_today"`）：站点每日只发一次，重复刷新不会二次发放。刷新不消耗任何配额，确需重跑加 `--force` 即可，无需清账本。
+- **首次签到没有基线**也可由站点成功提示/已签到状态确认；`creditDelta` 仍为 `null`，不把提示奖励冒充余额增量。若无任何成功证据，则明确失败并留下本轮观测用于后续核对。
+- **当天已到账会跳过**（`skipped: "already_credited_today"`）；进入页面后发现已签到也不点击（`skipped: "already_checked_in"`）。`--force` 只绕过账本跳过，仍尊重站点每日一次限制。
 - **不需要 `--close-after`**：本命令不开批量、不分组，跑完只回收隔离窗口，Edge 进程留着。
 - **需要账号已绑定身份**：未绑定时报 `ANYROUTER_NOT_BOUND`，提示先运行 `bind-anyrouter`。
 - **snapshot 与 recheck 同样支持 AnyRouter**（`--site anyrouter`，见下节）。
@@ -226,8 +227,8 @@ node src/cli.ts accounts recheck edge-6 --site anyrouter       # 复查 AnyRoute
 - **snapshot 按站点各采一次**：账号在哪些站点绑了身份就采哪些（AgentRouter 取 `expected-identity`，AnyRouter 取 `bind-anyrouter` 的身份），各写一条独立记录（`<别名>` / `<别名>@anyrouter`）。返回值是**数组**（每站一条），顶层给 `total` / `saved`。
 - **身份按站点取**：拿错站点的身份会把正常页面判成 `IDENTITY_MISMATCH`，所以适配器各自提供 `identityMatches`——AgentRouter 用子串包含（VOM 会把身份拆成多个节点），AnyRouter 新版额外从页面账号资料读取用户名精确比对。
 - **`recheck --site`** 默认 `agentrouter`（既有行为不变）；指定的站点没绑身份时报 `SITE_NOT_BOUND`，站点 id 拼错报 `INVALID_SITE`。
-- **每日额度取适配器的 `dailyCredit`**，不再是写死的 25——将来接额度不同的站点不会静默算错。
-- **AnyRouter 没有"今日已签到"提示**（站点压根不显示），所以它的 `alreadyCheckedIn` 恒为 false，到账只能靠账本 + 余额基线判断。
+- **到账不设固定 $25 门槛**：使用配对的 Δ余额 + Δ消耗 > 0；AnyRouter 新版为随机奖励，小额奖励与高消耗账号也能正确核对。
+- **只读入口不变**：`snapshot` / `recheck` 仍读取概览页，不点击签到。资料页新增的“已签到”状态由签到流程识别，并与账本、余额增量交叉核验。
 
 ### AnyRouter 批量签到（`zenx accounts anyrouter-checkin-all`）
 
@@ -235,14 +236,14 @@ node src/cli.ts accounts recheck edge-6 --site anyrouter       # 复查 AnyRoute
 
 ```powershell
 node src/cli.ts accounts anyrouter-checkin-all            # 全部已绑定的 AnyRouter 账号
-node src/cli.ts accounts anyrouter-checkin-all --force    # 已到账的也强制刷新
+node src/cli.ts accounts anyrouter-checkin-all --force    # 绕过账本跳过；页面已签到仍不点击
 ```
 
 ```json
-{ "ok": true, "total": 2, "credited": 0, "skipped": 0, "failed": 0,
+{ "ok": true, "total": 2, "credited": 2, "skipped": 0, "failed": 0,
   "accounts": [
-    { "alias": "edge-6",   "identity": "linuxdo_85789", "ok": true, "balanceAfter": 5121.77, "credited": false, "launched": false },
-    { "alias": "edge-p16", "identity": "linuxdo_85219", "ok": true, "balanceAfter": 5037.06, "credited": false, "launched": false }
+    { "alias": "edge-6",   "identity": "linuxdo_85789", "ok": true, "balanceAfter": 5121.77, "credited": true, "checkinReward": 25, "launched": false },
+    { "alias": "edge-p16", "identity": "linuxdo_85219", "ok": true, "balanceAfter": 5037.06, "credited": true, "checkinReward": 25, "launched": false }
   ] }
 ```
 
@@ -252,7 +253,7 @@ node src/cli.ts accounts anyrouter-checkin-all --force    # 已到账的也强�
 - **离线按需拉起 Edge**：与 `ensure-online` 同一套逻辑，只拉起离线的；`launched` 字段如实记录哪些是本轮拉起的。
 - **今天已到账的连 Edge 都不拉起**：预判在拉起之前，省一个 Edge 进程（批量 AgentRouter 刚跑完时内存正紧）。
 - **单个失败不中断后续账号**，最后汇总成功/跳过/失败；`ok` 为 false 表示至少有一个失败。
-- **不做限流冷却与 `--window` 分组**：AnyRouter 刷新不消耗站点登录配额，且账号很少，这两套机制用不上。
+- **串行按钮签到**：不退出重登，不自动重复点击；账号少，不使用登录冷却或 `--window` 分组。
 - **`--close-after` 同样有效**（多半是被 `checkin-all` 传下来的）：只关本轮由 zenx 拉起的实例，用户自己的 Edge 保留。
 
 ### 一条命令签完两个站点：`zenx accounts checkin-all`
@@ -265,7 +266,7 @@ node src/cli.ts accounts checkin-all --anyrouter no   # 只签 AgentRouter
 node src/cli.ts accounts checkin-all --close-after    # 两个阶段都只关自己拉起的实例
 ```
 
-顺序是刻意的：AnyRouter 只有两个账号、刷新不消耗站点登录配额，先把它签完，后面万一撞上
+顺序是刻意的：AnyRouter 账号少、按钮签到不退出重登，先把它签完，后面万一撞上
 AgentRouter 的限流要等 15 分钟，这边的钱已经落袋了。`--close-leftover` 也排在 AnyRouter
 阶段之前——那段同样会按需拉起 Edge，清晚了就会和新拉起的实例混在一起。
 
