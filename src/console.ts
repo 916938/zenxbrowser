@@ -115,12 +115,20 @@ export async function readConsoleState(
       identityMatch = parseEvaluate(identityReply.stdout) === expectedIdentity;
     }
     const manual = site.classify.manualIntervention(text);
+    const balance = extractBalance(text, site);
+    const totalSpent = extractTotalSpent(text, site);
     const state: ConsoleState = {
       text,
       login: manual ? "manual_intervention" : site.classify.loggedOut(text) ? "logged_out" : "logged_in",
       identityMatch,
-      balance: extractBalance(text, site),
-      totalSpent: extractTotalSpent(text, site),
+      balance,
+      // 「历史消耗」读到 0 而「当前余额」同时读不到 → 消耗栏是页面未渲染完的
+      // 占位 $0，不是真值：两者在同一张卡片上，真值 0（新号从未消费）必然伴随
+      // 可读余额。占位 0 一旦入库，会把差分基准拉到 0，让下一个真实读数凭空
+      // 多出一大笔"消耗"（实测 2026-12-04 edge-5：total_spent=0 的快照使 12-06
+      // 报表当日消耗虚增 $2351.51）。checkin 路径不受影响：它走
+      // saveAutomaticSnapshot 的 balance>0 完整性门槛，占位 0 会被记为 ok=0。
+      totalSpent: balance === null && totalSpent === 0 ? null : totalSpent,
       siteCheckedIn: site.classify.alreadyCheckedIn(text),
     };
     return manual ? { ...state, pageFeature: manual } : state;

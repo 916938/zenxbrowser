@@ -829,25 +829,31 @@ export function dailyTotals(options: { days?: number } = {}, file: string = DEFA
       }
 
       // 消耗：相邻两个观测点的"历史消耗"增量，记在较晚那个观测点所在的日子。
+      // 「历史消耗」是站点侧只增不减的累计计数器，读数变小只有两种可能：
+      // a) 页面未渲染完整，消耗栏显示占位 $0 而真值没出来（实测 2026-12-04
+      //    edge-5 的 total_spent=0 快照让 12-06 报表凭空多出 $2351.51 当日消耗——
+      //    负 delta 被跳过但基准被拉到 0，次日真实读数全额成了"假消耗"）；
+      // b) 站点真的重置了计数器。两者从数据上无法区分，统一按"该观测点无效"处理：
+      //    跳过且**不更新基准**。站点重置后的新消耗在计数器涨回旧基准前会被漏报，
+      //    宁可少算也不制造假数据（与"负值不计入"的既有口径一致）。
       let previousSpent: number | null = null;
       for (const observation of observations) {
         if (observation.totalSpent === null) continue;
+        if (previousSpent !== null && observation.totalSpent < previousSpent) continue;
         if (previousSpent !== null) {
           const delta = observation.totalSpent - previousSpent;
-          if (delta >= 0) {
-            const entry = entryFor(observation.day);
-            const siteEntry = siteEntryFor(entry, site);
-            entry.all.spentSum += delta;
-            entry.all.spentAccounts += 1;
-            siteEntry.spentSum += delta;
-            siteEntry.spentAccounts += 1;
-            let aliases = snapshotSpentAliases.get(observation.day);
-            if (!aliases) { aliases = new Set(); snapshotSpentAliases.set(observation.day, aliases); }
-            aliases.add(alias);
-            let dayDetail = spentDetail.get(observation.day);
-            if (!dayDetail) { dayDetail = new Map(); spentDetail.set(observation.day, dayDetail); }
-            dayDetail.set(alias, { spent: round2(delta), source: "snapshot" });
-          }
+          const entry = entryFor(observation.day);
+          const siteEntry = siteEntryFor(entry, site);
+          entry.all.spentSum += delta;
+          entry.all.spentAccounts += 1;
+          siteEntry.spentSum += delta;
+          siteEntry.spentAccounts += 1;
+          let aliases = snapshotSpentAliases.get(observation.day);
+          if (!aliases) { aliases = new Set(); snapshotSpentAliases.set(observation.day, aliases); }
+          aliases.add(alias);
+          let dayDetail = spentDetail.get(observation.day);
+          if (!dayDetail) { dayDetail = new Map(); spentDetail.set(observation.day, dayDetail); }
+          dayDetail.set(alias, { spent: round2(delta), source: "snapshot" });
         }
         previousSpent = observation.totalSpent;
       }

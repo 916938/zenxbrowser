@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   balanceSeries,
+  dailyTotals,
   DEFAULT_DB_FILE,
   insertCheckin,
   insertSnapshot,
@@ -290,4 +291,63 @@ test("db 独立实例互不干扰", (t) => {
   insertCheckin(record({ alias: "only-a" }), a);
   assert.equal(listCheckins({}, a).length, 1);
   assert.equal(listCheckins({}, b).length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// dailyTotals：消耗差分对"占位 0 / 计数器回退"的防御
+//
+// 站点「历史消耗」是只增不减的累计计数器。页面未渲染完整时消耗栏会显示占位
+// $0（同时余额也读不到），这种快照一旦被当成有效观测点，差分基准会被拉到 0，
+// 下一个真实读数与假基准之差全额成为"假消耗"——实测 2026-12-04 edge-5 的
+// total_spent=0 快照（ok=1、balance=null）让 12-06 报表凭空多出 $2351.51。
+// ---------------------------------------------------------------------------
+
+/** 快照记录速写。 */
+const snap = (file: string, time: string, balance: number | null, totalSpent: number | null) =>
+  insertSnapshot({
+    time, alias: "edge-5", instanceId: "i", identity: "github_136585",
+    balance, totalSpent, ok: true, errorCode: null,
+  }, file);
+
+test("db 每日总额：占位 0 快照不更新差分基准，次日真实读数不产生假消耗", (t) => {
+  const file = tempDb(t);
+  // 复刻 2026-12-04 ~ 12-06 的 edge-5 序列（本地日，04:00Z=本地正午）。
+  snap(file, "2026-12-02T04:00:00.000Z", 2321.52, 2351.51); // 基准：真实累计
+  snap(file, "2026-12-03T04:00:00.000Z", null, 0);          // 页面未渲染：占位 0（ok=1）
+  snap(file, "2026-12-04T04:00:00.000Z", 2346.52, 2351.51); // 恢复：与基准一致
+
+  const days = dailyTotals({}, file);
+  const byDay = new Map(days.map((d) => [d.day, d]));
+  assert.equal(days.length, 3);
+  // 修复前的行为：12-03 跳过但基准被拉到 0，12-04 记 -$2351.51（假消耗）。
+  const last = byDay.get("2026-12-04");
+  assert.equal(last?.spentSum, 0, "累计值未变，当日消耗必须是 0 而不是 2351.51");
+  assert.equal(last?.spentAccounts, 1, "看到且没花钱");
+  const fake = byDay.get("2026-12-03");
+  assert.equal(fake?.spentSum, null, "占位读数没有观测价值，该日无可比消耗");
+});
+
+test("db 每日总额：站点真重置（计数器回退）不重复计旧消耗，涨回旧基准后只计新消耗", (t) => {
+  const file = tempDb(t);
+  snap(file, "2026-12-01T04:00:00.000Z", 100, 100);
+  snap(file, "2026-12-02T04:00:00.000Z", 90, 40);   // 回退：跳过，基准保持 100
+  snap(file, "2026-12-03T04:00:00.000Z", 80, 60);   // 仍低于旧基准：跳过
+  snap(file, "2026-12-04T04:00:00.000Z", 70, 130);  // 涨回并超过：只计增量 30
+
+  const days = dailyTotals({}, file);
+  const byDay = new Map(days.map((d) => [d.day, d]));
+  assert.equal(byDay.get("2026-12-02")?.spentSum, null, "回退日不计");
+  assert.equal(byDay.get("2026-12-03")?.spentSum, null, "未涨回旧基准不计");
+  assert.equal(byDay.get("2026-12-04")?.spentSum, 30, "只计超出旧基准的新消耗");
+});
+
+test("db 每日总额：累计值正常增长时差分照旧计入", (t) => {
+  const file = tempDb(t);
+  snap(file, "2026-12-01T04:00:00.000Z", 100, 100);
+  snap(file, "2026-12-02T04:00:00.000Z", 90, 160);
+
+  const days = dailyTotals({}, file);
+  assert.equal(days.length, 2);
+  assert.equal(days[1].spentSum, 60);
+  assert.deepEqual(days[1].spentDetails, [{ alias: "edge-5", spent: 60, source: "snapshot" }]);
 });

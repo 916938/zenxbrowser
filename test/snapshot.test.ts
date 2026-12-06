@@ -116,7 +116,7 @@ test("页面读到 $0 时视为未渲染，快照记 null 而不是 0", async (t
   // 0 若被当成真值，报表会把"隐藏窗口"当成"余额归零"，制造假到账/假归零。
   const result = await snapshotOne(home, runner({ text: "控制台 当前余额 $0 历史消耗 $0 G github_16350 chevron_down" }), account.alias, 45_000, { dbFile, ...fast });
   assert.equal(result.balance, null, "0 不是可用的余额读数");
-  assert.equal(result.totalSpent, 0, "消耗 0 是合法读数，站点确实没有消耗");
+  assert.equal(result.totalSpent, null, "余额与消耗同卡片：余额是占位 $0 时消耗 $0 也是占位（真·未消费账号必有可读余额）");
   assert.equal(listSnapshots({ alias: account.alias }, dbFile)[0].balance, null);
 });
 

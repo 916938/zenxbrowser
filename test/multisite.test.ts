@@ -76,6 +76,22 @@ test("readConsoleState 默认读 AgentRouter", async () => {
   assert.ok(calls.some((c) => c[0] === "navigate" && c[1] === agentRouter.consoleUrl));
 });
 
+test("readConsoleState 消耗栏占位 $0 且余额缺失时，totalSpent 按缺失处理", async () => {
+  // 页面未渲染完整：余额读不到、消耗栏是占位 $0（2026-12-04 edge-5 实测形态，
+  // 该行快照让 12-06 报表凭空多出 $2351.51 当日消耗）。
+  const pages = { [agentRouter.consoleUrl]: "Agent Router 控制台 数据看板 历史消耗 $0 G github_206707 chevron_down" };
+  const state = await readConsoleState(runner({ pages }), edge.instance_id, "github_206707", budget, fast.sleep);
+  assert.equal(state.balance, null);
+  assert.equal(state.totalSpent, null, "余额与消耗同卡片，余额缺失时消耗 0 只能是占位值");
+});
+
+test("readConsoleState 历史消耗 $0 伴随可读余额时保留真值 0（新号未消费）", async () => {
+  const pages = { [agentRouter.consoleUrl]: "Agent Router 控制台 当前余额 $1175.00 历史消耗 $0 G github_206707 chevron_down" };
+  const state = await readConsoleState(runner({ pages }), edge.instance_id, "github_206707", budget, fast.sleep);
+  assert.equal(state.balance, 1175);
+  assert.equal(state.totalSpent, 0, "有余额没消耗才是真的没花过钱");
+});
+
 test("readConsoleState 传入 anyRouter 就读 AnyRouter，且身份按该站点判定", async () => {
   const calls: string[][] = [];
   const state = await readConsoleState(runner({ calls }), edge.instance_id, "linuxdo_85789", budget, fast.sleep, anyRouter);
